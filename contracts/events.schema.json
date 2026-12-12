@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AiNiee Manga SSE payloads",
+  "oneOf": [
+    {
+      "additionalProperties": false,
+      "properties": {
+        "stream_id": {
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$",
+          "title": "Stream Id",
+          "type": "string"
+        },
+        "epoch": {
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$",
+          "title": "Epoch",
+          "type": "string"
+        },
+        "seq": {
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "title": "Seq",
+          "type": "integer"
+        },
+        "type": {
+          "enum": [
+            "project.created",
+            "project.changed",
+            "project.removed"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "ts": {
+          "title": "Ts",
+          "type": "string"
+        },
+        "project_id": {
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$",
+          "title": "Project Id",
+          "type": "string"
+        },
+        "data": {
+          "additionalProperties": true,
+          "title": "Data",
+          "type": "object"
+        }
+      },
+      "required": [
+        "stream_id",
+        "epoch",
+        "seq",
+        "type",
+        "ts",
+        "project_id",
+        "data"
+      ],
+      "title": "Event",
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "server_time": {
+          "title": "Server Time",
+          "type": "string"
+        },
+        "interval_ms": {
+          "default": 15000,
+          "title": "Interval Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "server_time"
+      ],
+      "title": "Heartbeat",
+      "type": "object"
+    },
+    {
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "enum": [
+            "CURSOR_MISMATCH",
+            "CURSOR_AHEAD",
+            "CURSOR_INVALID"
+          ],
+          "title": "Reason",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "title": "StreamReset",
+      "type": "object"
+    }
+  ]
+}
