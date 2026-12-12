@@ -25,7 +25,8 @@
           "enum": [
             "project.created",
             "project.changed",
-            "project.removed"
+            "project.removed",
+            "job.changed"
           ],
           "title": "Type",
           "type": "string"

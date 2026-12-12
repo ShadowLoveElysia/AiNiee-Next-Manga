@@ -13,6 +13,7 @@ from .models import (
     PageScript,
     SetScript,
 )
+from .planning import HostScript, validate_positions
 from .storage import encode, identifier
 
 
@@ -25,13 +26,9 @@ def _validated_script(page: Page, request: SetScript) -> PageScript:
     if script.page_id != page.id or script.source_sha256 != page.source.content_hash:
         raise DomainError("SCRIPT_SOURCE_MISMATCH", "Script does not belong to this page")
     items = {item.item_id: item for item in script.items}
-    orders = {item.reading_order for item in script.items}
-    if len(items) != len(script.items) or len(orders) != len(script.items):
-        raise DomainError("SCRIPT_DUPLICATE_ITEM", "Item IDs and reading orders must be unique", 422)
-    for item in items.values():
-        x1, y1, x2, y2 = item.approx_bbox
-        if not (0 <= x1 < x2 <= page.size.width and 0 <= y1 < y2 <= page.size.height):
-            raise DomainError("SCRIPT_INVALID_BBOX", "Text box outside the oriented page", 422)
+    if len(items) != len(script.items):
+        raise DomainError("SCRIPT_DUPLICATE_ITEM", "Item IDs must be unique", 422)
+    validate_positions(script.items, page.size)
 
     locked = {item.item_id: item for item in page.script.items if item.locked} if page.script else {}
     unlock = set(request.unlock_item_ids)
@@ -58,6 +55,10 @@ def _set_script(page: Page, request: SetScript) -> Page:
     return page.model_copy(
         update={
             "script": script,
+            "tracks_context": isinstance(request, HostScript)
+            or bool(
+                page.tracks_context and page.script and page.script.context_digest == script.context_digest
+            ),
             "script_hash": _digest(script),
             "script_revision": page.script_revision + 1,
             "text_presence": "detected",

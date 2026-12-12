@@ -13,6 +13,7 @@ from zipfile import ZipFile
 from .assets import is_link, verified_blob
 from .errors import DomainError
 from .models import Bootstrap
+from .planning import stale_pages
 from .review import export_asset_id
 from .storage import publish_directory
 
@@ -69,6 +70,11 @@ def export_volume(project: ProjectStore, destination: Path) -> int:
     snapshot = project.bootstrap(project.project_id)
     if not snapshot.pages:
         raise DomainError("PROJECT_EMPTY", "No pages to export", 422)
+    stale = stale_pages(snapshot.pages)
+    if stale:
+        raise DomainError(
+            "CONTEXT_STALE", "Review pages with changed prior context", details={"page_ids": sorted(stale)}
+        )
     pages = _pages(project, snapshot)
     if target.suffix.lower() == ".cbz":
         _write_cbz(target, pages)

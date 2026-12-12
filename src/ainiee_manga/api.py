@@ -3,20 +3,24 @@
 import asyncio
 import logging
 import secrets
+from io import BytesIO
 from pathlib import Path
+from threading import BoundedSemaphore
 from typing import Annotated
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, Header, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
 from . import __version__
 from .assets import FORMATS, MAX_PAGE_PIXELS, MAX_UPLOAD_BYTES, upload_asset, verified_blob
+from .desk import WebExecution, desk_router
 from .errors import DomainError, validation_issues
+from .jobs import Cancellation, JobDetails, Journal
 from .models import (
     AcceptCandidate,
     AddCandidate,
@@ -39,6 +43,8 @@ from .models import (
     SetScript,
     StreamReset,
 )
+from .planning import stale_pages
+from .rendering import working
 from .storage import now
 from .store import Store
 
@@ -46,9 +52,11 @@ bearer = HTTPBearer(auto_error=False)
 ERROR_RESPONSES = {code: {"model": Error} for code in (401, 403, 404, 409, 413, 415, 422, 500, 503)}
 
 
-def create_app(data_dir: Path, token: str) -> FastAPI:
+def create_app(data_dir: Path, token: str, *, execution: WebExecution | None = None) -> FastAPI:
     if len(token) < 32 or not token.isascii() or not token.isprintable() or " " in token:
         raise DomainError("TOKEN_REQUIRED", "Set AINIEE_MANGA_TOKEN to at least 32 random ASCII characters")
+    if execution:
+        execution.check()
     store = Store(data_dir)
 
     def authorize(credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
@@ -67,6 +75,7 @@ def create_app(data_dir: Path, token: str) -> FastAPI:
         openapi_url=None,
     )
     app.state.store = store
+    app.include_router(desk_router(store, execution))
 
     def error_response(request, code, message, status, details=None):
         request_id = getattr(request.state, "request_id", str(uuid4()))
@@ -122,11 +131,17 @@ def create_app(data_dir: Path, token: str) -> FastAPI:
         unavailable = {"status": "unsupported", "reason_key": "capabilities.not_implemented"}
         return Capabilities(
             stages={
-                **{name: unavailable for name in ("detect", "ocr", "translate", "inpaint", "render")},
+                **{name: unavailable for name in ("detect", "inpaint")},
+                **{
+                    name: {"status": "ready"}
+                    if execution
+                    else {"status": "disconnected", "reason_key": "capabilities.local_cli_only"}
+                    for name in ("ocr", "translate", "render")
+                },
                 **{name: {"status": "ready"} for name in ("import", "script", "review")},
             },
             export_formats=["png", "cbz"],
-            export_transports=["local_cli"],
+            export_transports=["local_cli", "download"],
             agent={"runtime": unavailable, "image_generation": unavailable},
             max_upload_bytes=MAX_UPLOAD_BYTES,
             max_page_pixels=MAX_PAGE_PIXELS,
@@ -146,7 +161,18 @@ def create_app(data_dir: Path, token: str) -> FastAPI:
 
     @app.get("/v1/projects/{project_id}/bootstrap", response_model=Bootstrap)
     def bootstrap(project_id: str):
-        return store.bootstrap(project_id)
+        snapshot = store.bootstrap(project_id)
+        snapshot.stale_pages = sorted(stale_pages(snapshot.pages))
+        return snapshot
+
+    @app.get("/v1/projects/{project_id}/jobs/{job_id}", response_model=JobDetails)
+    def job_details(project_id: str, job_id: str):
+        return Journal(store.project(project_id)).details(job_id)
+
+    @app.post("/v1/projects/{project_id}/jobs/{job_id}:cancel", response_model=Cancellation)
+    def cancel_job(project_id: str, job_id: str):
+        Journal(store.project(project_id)).cancel(job_id)
+        return {"id": job_id, "cancel_requested": True}
 
     @app.patch("/v1/projects/{project_id}", response_model=EditResult)
     def rename(project_id: str, body: RenameProject):
@@ -195,6 +221,23 @@ def create_app(data_dir: Path, token: str) -> FastAPI:
         asset = store.asset(asset_id)
         path = verified_blob(store.project(asset.project_id).root, asset.working_hash)
         return FileResponse(path, media_type="image/png")
+
+    # Decoding several long pages at once can exhaust the process memory.
+    thumbnail_slot = BoundedSemaphore(1)
+
+    @app.get(
+        "/v1/assets/{asset_id}/thumbnail",
+        response_class=Response,
+        responses={200: {"content": {"image/png": {"schema": {"type": "string", "format": "binary"}}}}},
+    )
+    def thumbnail(asset_id: str):
+        asset = store.asset(asset_id)
+        with thumbnail_slot, working(store.project(asset.project_id), asset) as image:
+            with image.crop((0, 0, image.width, min(image.height, image.width * 2))) as sample:
+                sample.thumbnail((96, 160))
+                data = BytesIO()
+                sample.save(data, format="PNG")
+        return Response(data.getvalue(), media_type="image/png")
 
     @app.post("/v1/projects/{project_id}/pages", response_model=EditResult, status_code=201)
     def import_page(project_id: str, body: ImportPage):

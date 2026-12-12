@@ -1,0 +1,148 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Thresholds": {
+      "properties": {
+        "block_size": {
+          "default": 128,
+          "title": "Block Size",
+          "type": "integer"
+        },
+        "channel_delta": {
+          "default": 16,
+          "title": "Channel Delta",
+          "type": "integer"
+        },
+        "max_outside_ratio": {
+          "default": 0.01,
+          "title": "Max Outside Ratio",
+          "type": "number"
+        },
+        "max_block_ratio": {
+          "default": 0.05,
+          "title": "Max Block Ratio",
+          "type": "number"
+        },
+        "max_mean_delta": {
+          "default": 2.0,
+          "title": "Max Mean Delta",
+          "type": "number"
+        },
+        "min_background_ratio": {
+          "default": 0.25,
+          "title": "Min Background Ratio",
+          "type": "number"
+        },
+        "min_box_edge": {
+          "default": 4,
+          "title": "Min Box Edge",
+          "type": "integer"
+        },
+        "min_changed_pixels": {
+          "default": 4,
+          "title": "Min Changed Pixels",
+          "type": "integer"
+        },
+        "min_text_iou": {
+          "default": 0.25,
+          "title": "Min Text Iou",
+          "type": "number"
+        }
+      },
+      "title": "Thresholds",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "default": "rgba-ocr-v1-56a3d207c6d2189d",
+      "title": "Version",
+      "type": "string"
+    },
+    "thresholds": {
+      "$ref": "#/$defs/Thresholds",
+      "default": {
+        "block_size": 128,
+        "channel_delta": 16,
+        "max_outside_ratio": 0.01,
+        "max_block_ratio": 0.05,
+        "max_mean_delta": 2.0,
+        "min_background_ratio": 0.25,
+        "min_box_edge": 4,
+        "min_changed_pixels": 4,
+        "min_text_iou": 0.25
+      }
+    },
+    "passed": {
+      "title": "Passed",
+      "type": "boolean"
+    },
+    "issues": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Issues",
+      "type": "array"
+    },
+    "item_issues": {
+      "additionalProperties": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "title": "Item Issues",
+      "type": "object"
+    },
+    "outside_pixels": {
+      "title": "Outside Pixels",
+      "type": "integer"
+    },
+    "outside_changed_ratio": {
+      "title": "Outside Changed Ratio",
+      "type": "number"
+    },
+    "outside_mean_delta": {
+      "title": "Outside Mean Delta",
+      "type": "number"
+    },
+    "max_block_ratio": {
+      "title": "Max Block Ratio",
+      "type": "number"
+    },
+    "mask_violations": {
+      "anyOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Mask Violations"
+    },
+    "matched_items": {
+      "title": "Matched Items",
+      "type": "integer"
+    },
+    "unexpected_items": {
+      "title": "Unexpected Items",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "passed",
+    "issues",
+    "item_issues",
+    "outside_pixels",
+    "outside_changed_ratio",
+    "outside_mean_delta",
+    "max_block_ratio",
+    "mask_violations",
+    "matched_items",
+    "unexpected_items"
+  ],
+  "title": "QAReport",
+  "type": "object"
+}

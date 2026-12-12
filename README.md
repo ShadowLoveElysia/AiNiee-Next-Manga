@@ -1,8 +1,22 @@
 # AiNiee-Next-Manga
 
-本地漫画工程、脚本审校与成品导出工具，独立 Python 包名为 `ainiee-manga`。可以导入一卷原图，保存逐页脚本，登记外部制作的候选图，人工确认后导出整卷。工程可以离线搬迁。
+独立 Python 包 `ainiee-manga` 管理可搬迁的漫画工程。0.4 接入新版 AiNiee-Next WebUI，提供 Mode A 流水线、逐页脚本审校与 PNG、CBZ 整卷导出。手动流程可以完全离线运行，云端流程需要显式启用并确认。传统排字与 GPU 推理尚未接入。
 
-当前版本没有接入自动识字、宿主翻译、图像编辑模型或 WebUI。项目不读取 AiNiee-Next 的 Profile 或密钥，不依赖主仓的 Python 模块、Torch 或 CUDA。旧 `mangaProject` 不会被自动读取或迁移。
+## 打开漫画工作台
+
+需要与本版配套的主仓源码、主仓自己的 `.venv` 和已构建的 `Tools/WebUI/dist`。主仓首次使用时按其 WebUI 说明构建前端。以下命令在独立漫画仓执行，按实际路径替换可信的主仓和工作目录。
+
+```powershell
+uv sync --locked --no-dev
+.\.venv\Scripts\ainiee-manga.exe webui --host-root "D:\AiNiee-Next-main\AiNiee-Next" --data-dir "D:\Manga\work"
+```
+
+打开 [漫画翻译](http://127.0.0.1:8000/#/manga)。可用 `--port 8010` 改变 WebUI 端口。每次启动使用独立的回环端口和随机令牌，退出时按 Ctrl+C。已有 WebUI 或桌面壳可使用下文的分开启动方式。
+
+1. 选中工作目录下已有的工程或创建新卷。选择 PNG、JPEG、WebP，按数字顺序一次加入整卷。CBZ、ZIP 和文件夹可在服务启动前用下文的 CLI 导入。
+2. 框选原图上的文字，录入原译文，调整顺序或锁定台词。保存修改会使原有候选过期。若多个窗口同时编辑同一页，先复制需要保留的草稿再放弃本地修改。
+3. 上传同尺寸的候选译图，滚动或缩放对照，逐页采纳或确认无字。所有页通过后可以下载 CBZ。
+4. 需要整卷翻译或单页重画时，按下文配置两个图像服务凭据，联合启动命令再加 `--vision-model 模型名`。在工作台核对卷号、页面范围和阶段调用上限，再明确同意发送内容和产生费用。WebUI 不自动采纳结果，不接受运行路径与密钥。任务进度来自本地持久事件流，断线后从快照游标继续。请求取消会在阶段边界生效。恢复任务及处理未知计费结果请使用下文的 CLI。
 
 ## 快速开始
 
@@ -25,6 +39,73 @@ $first = $volume.pages[0]
 - 输入目录与目标工程应分开。导入、快照、导出均要求目标不存在。ZIP 仅接受未加密的 Stored 和 Deflate，不按压缩包文件名向磁盘解包。拒绝越界路径、链接和重复页路径。
 - 单张上限 64 MiB 和 8000 万像素，整卷最多 2000 页、10000 个目录项、40 亿像素。批量导入的总输入与展开大小各限 2 GiB。ZIP 中央目录读取上限 16 MiB。
 - 规范化工作图为 EXIF 方向校正后的 RGBA PNG。脚本与切片使用该图的像素坐标。切片优先避开脚本中的文字框，再寻找低纹理行。未提供脚本时无法判断未标记文字的位置。重叠带为上下文，每个文字条目只属于一个切片。文字区域超过窗口上限时会提示增大窗口。
+
+## Mode A 单卷流程
+
+先预览。此命令只读工程，不加载宿主配置，不联网，也不创建任务。统计按页面计算，实际调用数受缓存、切片、重试和识别结果影响。
+
+```powershell
+& $manga run $project
+& $manga run $project --page-id $first.page_id --until translate
+```
+
+### 一键直出与保密要求
+
+**一键直出不适用于保密环境。** 根据服务条款和账户设置，模型提供商可能保留提交的图片与文字，用于训练下一代模型。部分生成式模型会在图片中嵌入肉眼不可见的隐形水印。涉及隐私、保密或未公开稿件时，请使用本地审校，手动录入译文并导入同尺寸译图。
+
+一键直出自动识别、翻译、嵌字，适合快速生成阅读稿。不同工程可以并发，同一卷按页顺序处理以保留上下文。译文质量受模型和原图影响，请复核人名、语气和漏字。逐页出图成本较高，重试或未通过质检也可能计费。建议先试译一页。
+
+生成图与原画布尺寸不同时，扩展保留原始返回图，将候选图等比缩放至原画布并在需要时居中补白。长图切片先适配再拼接。适配后的图仍须接受画面和文字检查，请留意线条、网点和气泡位置。手动上传、蒙版和导出仍要求匹配原画布。
+
+### 使用云端前
+
+只处理已获准发送给对应服务的页面。启动和恢复必须显式传入 `--allow-cloud`。通过进程环境注入服务凭据，避免放进命令、工程和日志。
+
+| 阶段 | 数据与配置 |
+| --- | --- |
+| 识字与成片核字 | 使用 `AINIEE_MANGA_VISION_KEY` 和 `--vision-model`，将工作图或候选图发给外部图像识别服务。需要支持图像输入和 JSON 输出的视觉模型 |
+| 宿主翻译 | `--host-root` 指向可信的 AiNiee-Next 源码目录，使用该目录自己的 `.venv` 与当前翻译 Profile。宿主将文本与规则上下文发给该 Profile 选择的平台。图像凭据不传给宿主，宿主密钥不返回漫画进程 |
+| 图像编辑 | 使用 `AINIEE_MANGA_EDIT_KEY`，将原始工作图或选定切片及替换清单发给外部图像编辑服务。优先解析 base64，只允许不带凭据的同源 HTTPS 结果下载 |
+| 本地审校 | 先检查尺寸、文字框外漂移及可见变化。像素检查通过后再独立识字，按几何位置和文字逐项核对。看不清、无字待确认、位置含糊、译文不符或旧结果都不能自动放行 |
+
+以下示例会发起可能收费的请求。`$visionModel` 取自本机环境中的模型名，按实际安装位置设置 `$hostRoot`。
+
+```powershell
+$visionModel = $env:AINIEE_MANGA_VISION_MODEL
+$hostRoot = "D:\AiNiee-Next-main\AiNiee-Next"
+& $manga run $project --allow-cloud --page-id $first.page_id --vision-model $visionModel --host-root $hostRoot --volume-index 1 --max-calls 6 --retries 1
+& $manga jobs $project
+```
+
+- 去掉 `--page-id` 后按卷内顺序处理所有页面。默认保留现有脚本，跳过已采纳和人工确认无字的页。没有脚本时先识字，再由宿主提交翻译。前 3 页可用的已定稿内容参与上下文和翻译记忆。分卷术语、角色召回和分块沿用宿主逻辑。宿主按页隔离，限流桶不跨页共享，不发起 RAG 或额外的一致性请求。
+- `--until recognize` 仅识字，不需要宿主或图像编辑密钥。`--until translate` 停在脚本。识字条目与顺序独立，无法对齐的锁词交给用户复核。用 `transcript PROJECT PAGE_ID JOB_ID OUTPUT.json` 导出识字原文，请把文件放在工程外的私密位置。
+- `--replan` 重新识字和评估翻译。人工锁定的原文和译文受保护。前页原译文或摘要有变化时，受影响的脚本会在 `status` 中标为 `context_stale`，阻止误采纳和导出。`--redraw` 以当前脚本重新生成候选，绕过已缓存的图像回执。
+- `--strip-height 2048` 将过高页面按文字框和低纹理位置切片渲染。只处理包含目标文字的切片，按各自负责的行拼回。当前初次识字和成片核字仍使用整页。
+- `--page-id PAGE_ID --mask PATH` 使用人工确认的同尺寸灰度 PNG 在本地合成。0 表示完全保护，255 表示使用候选像素。其间按灰度混合。文字框只用于定位和质检，不会自动充当安全蒙版。未提供蒙版时，框外漂移检测不能保证像素完全不变。
+- 默认即使质检通过也进入人工审校。只有指定 `--accept-passed` 才会采纳像素和复读两项均通过的候选。自动检测阈值尚未用真实漫画标定，建议先抽查。`audit PROJECT PAGE_ID CANDIDATE_ID` 离线检查已有候选，不发送图片，也不采纳。缺少独立核字时报告 `ocr_unavailable`。
+- `--max-calls` 是本任务阶段调用次数上限。一次视觉识字、一次宿主逐页翻译、一次图片编辑或一次成片复读各计一次，重试也占用额度。宿主内部可能分成多个文本请求，不能把此上限当作实际 API 次数或金额限制。`--retries` 为 0–3，默认 1，分别限制明确限流、响应格式错误和成片质检失败的重试。`--timeout` 默认 180 秒。
+
+### 查询、取消与恢复
+
+```powershell
+& $manga jobs $project
+& $manga jobs $project $jobId
+& $manga cancel $project $jobId
+```
+
+在另一个终端查看进度或取消。每个工程同时只运行一条流水线。任务详情保留尝试号、阶段、指纹和质检报告。取消在阶段边界生效，不能撤回已送达的请求。恢复沿用原任务选项和已用额度，宿主路径需再次指定。实际运行前确认工程与宿主可信。
+
+```powershell
+& $manga resume $project $jobId --allow-cloud --host-root $hostRoot --max-calls 12
+```
+
+只有需要提高总上限时才传入更大的 `--max-calls`。如果请求超时、服务器返回不确定结果，或者进程在提交后中断，先到服务商核对记录。未核对前普通恢复不会重发。
+
+- 放弃该次请求可运行 `skip-unknown PROJECT JOB_ID`。对应页留待人工复核，不触发网络。其他页可继续恢复。
+- 确认愿意承担再次计费的风险后，可在 `resume` 中加 `--retry-unknown`。这可能重复收费。
+- 已完成的阶段按指纹复用。不同任务独立计数。暂停后的任务请使用原 ID 续跑。工程和快照包含原文、译文、图像及任务回执，按私密文件保管。
+
+[识别响应](contracts/observations.schema.json)、[带条目 ID 的原文](contracts/transcript.schema.json)与[质检报告](contracts/qa-report.schema.json)均有独立契约。0.4 延续 0.3 的工程格式，可读取 0.2 工程，首次运行会在工程库中建任务表。建议先备份，使用新功能后不要用旧版回写。
 
 ## 单页审校
 
@@ -78,9 +159,12 @@ $review.candidates
 & $manga serve --data-dir "D:\Manga\work" --port 8767
 ```
 
+分开启动时给 WebUI 宿主和漫画服务注入相同的 `AINIEE_MANGA_TOKEN`。宿主通过 `AINIEE_MANGA_PORT` 选择 worker 端口，默认 8767。`serve` 如需启用网页提交，要同时设置 `--web-host-root` 和 `--vision-model` 并配置两个服务凭据。
+
 服务只监听 `127.0.0.1`，拒绝带 Origin 的浏览器请求，使用单用户 Bearer 鉴权。每个目录只运行一个服务。启动时索引目录下的直属 `*.amproj`。服务运行期间通过 CLI 新建或移动工程后，重启服务重新发现。索引可重建，各工程保留自身的修订、回执和事件。
 
-- 通过 `/v1/health` 与 `/v1/capabilities` 检查版本和能力。批量导入、切片规划、快照与整卷导出从本机 CLI 执行。
+- 通过 `/v1/health` 与 `/v1/capabilities` 检查版本和能力。工作台通过 `pages:batch` 批量加入已上传资产，使用 `export.cbz` 下载整卷。切片规划、快照与 PNG 目录导出继续从本机 CLI 执行。
+- 工程 bootstrap 的 `tasks` 提供最近 50 条任务摘要。通过 `job.changed` 跟踪进度，使用 `GET /v1/projects/{project_id}/jobs/{job_id}` 查询详情，使用 `POST /v1/projects/{project_id}/jobs/{job_id}:cancel` 请求取消。`POST /v1/projects/{project_id}/jobs` 默认禁用。启用后仍需携带当前快照游标和明确授权，任务参数不允许指定宿主执行路径。
 - HTTP 接口支持分步上传原始字节、添加页面、提交脚本、登记和采纳候选。使用 `client_edit_id` 与 `expected_revision` 提交编辑。单页图像使用资产返回的 `url` 和 `working_url` 获取。
 - 用实例或工程的 `bootstrap` 取得快照与 `snapshot_cursor`，再通过对应事件流的 `Last-Event-ID` 续读。收到 `stream.reset` 时重新获取该流快照。
 - [OpenAPI](contracts/openapi.json) 和 [SSE 事件](contracts/events.schema.json) 由运行时代码生成。宿主只需共享协议，宿主侧保管模型凭据和规则。

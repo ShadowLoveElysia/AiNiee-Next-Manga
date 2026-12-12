@@ -1,0 +1,288 @@
+"""Version 1 stdin bridge. Only this program runs in the AiNiee-Next environment."""
+
+import hashlib
+import json
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+class Rejected(Exception):
+    """A completed text response failed the host checks."""
+
+
+def _language(value):
+    from ModuleFolders.Service.TaskExecutor.TranslatorUtil import map_language_code_to_name
+
+    code = value.strip().lower()
+    code = {"chinese": "zh", "zh-hans": "zh-Hans", "zh-hant": "zh-Hant"}.get(code, code)
+    return map_language_code_to_name(code)
+
+
+def _configuration(settings, request):
+    from ModuleFolders.Domain.PromptBuilder.DynamicGlossary import (
+        apply_dynamic_glossary,
+        filter_legacy_references_for_prompt,
+    )
+    from ModuleFolders.Infrastructure.TaskConfig.TaskConfig import TaskConfig
+    from ModuleFolders.Infrastructure.TaskConfig.TaskType import TaskType
+
+    config = TaskConfig()
+    config.initialize(settings)
+    config.source_language = _language(request["source_language"])
+    config.target_language = _language(request["target_language"])
+    # Resolve the timeline before TextProcessor compiles exclusions and replacements.
+    config.dynamic_glossary_volume = request["volume_index"]
+    apply_dynamic_glossary(config, config.dynamic_glossary_volume)
+    filter_legacy_references_for_prompt(config)
+    config.dynamic_glossary_switch = False
+    config.user_thread_counts = 1
+    config.auto_set_output_path = False
+    config.rag_enabled = False
+    config.translation_consistency_enhancement = False
+    config.prepare_for_translation(TaskType.TRANSLATION)
+    if not config.model or not config.target_language:
+        raise ValueError("Incomplete translation configuration")
+    return config
+
+
+def _fingerprint(config):
+    from ModuleFolders.Infrastructure.TaskConfig.TaskConfig import (
+        RULE_CHILD_SWITCH_KEYS,
+        RULE_RUNTIME_DATA_KEYS,
+    )
+
+    keys = (
+        *RULE_CHILD_SWITCH_KEYS,
+        *RULE_RUNTIME_DATA_KEYS,
+        "active_profile",
+        "active_rules_profile",
+        "source_language",
+        "target_language",
+        "dynamic_glossary_volume",
+        "prompt_dictionary_switch",
+        "translation_prompt_selection",
+        "translation_memory_switch",
+        "auto_process_text_code_segment",
+        "pre_line_counts",
+        "tokens_limit_switch",
+        "lines_limit",
+        "tokens_limit",
+        "chunk_soft_limit_extra_lines",
+        "line_split_optimization_mode",
+        "few_shot_and_example_switch",
+        "response_check_switch",
+        "target_platform",
+        "model",
+        "sdk_request_mode",
+        "enable_prompt_caching",
+        "enable_stream_api",
+    )
+    body = {key: getattr(config, key, None) for key in keys}
+    body.update({key: value for key, value in vars(config).items() if key.startswith("character_recall_")})
+    platform = config.platforms[config.target_platform]
+    body["inference"] = {
+        key: platform.get(key)
+        for key in (
+            "api_format",
+            "region",
+            "temperature",
+            "top_p",
+            "presence_penalty",
+            "frequency_penalty",
+            "think_switch",
+            "think_depth",
+            "thinking_budget",
+            "structured_output_mode",
+            "max_output_tokens",
+        )
+    }
+    origin = urlsplit(config.base_url or "")
+    body["origin"] = [origin.scheme, origin.hostname, origin.port]
+    templates = sorted(Path("Resource/Prompt/Translate").glob("*.txt"))
+    body["templates"] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in templates}
+    body["protocol"] = 1
+    return hashlib.sha256(json.dumps(body, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _batches(config, request):
+    from ModuleFolders.Base.PluginManager import PluginManager
+    from ModuleFolders.Infrastructure.Cache.CacheFile import CacheFile
+    from ModuleFolders.Infrastructure.Cache.CacheItem import CacheItem, TranslationStatus
+    from ModuleFolders.Infrastructure.Cache.CacheManager import CacheManager
+    from ModuleFolders.Infrastructure.TaskConfig.TaskType import TaskType
+    from ModuleFolders.Service.TaskExecutor.TaskExecutor import TaskExecutor
+    from ModuleFolders.Service.TaskExecutor.TranslatorTask import TranslatorTask
+    from ModuleFolders.Service.TaskExecutor.TranslatorUtil import get_source_language_for_file
+
+    manager = CacheManager(subscribe_events=False)
+    file = CacheFile(storage_path="page.txt", file_project_type="Txt")
+    previous = request["previous"]
+    for page in previous:
+        for item in page["items"]:
+            file.items.append(
+                CacheItem(
+                    text_index=len(file.items) + 1,
+                    source_text=item["source_text"],
+                    translated_text=item["target_text"],
+                    translation_status=TranslationStatus.TRANSLATED,
+                )
+            )
+    for item in request["items"]:
+        file.items.append(
+            CacheItem(
+                text_index=len(file.items) + 1,
+                source_text=item["source_text"],
+                extra={"item_id": item["item_id"], "speaker": item["speaker"], "tone": item["tone"]},
+            )
+        )
+    manager.project.add_file(file)
+    executor = TaskExecutor(PluginManager(), manager, None, None)
+    executor.config = config
+    executor.build_translation_memory_index()
+    executor.request_limiter.set_limit(
+        config.tpm_limit,
+        config.rpm_limit,
+        getattr(config, "enable_rate_limit", False),
+        getattr(config, "custom_rpm_limit", 0),
+        getattr(config, "custom_tpm_limit", 0),
+    )
+    token_mode = config.tokens_limit_switch
+    chunks, contexts, _, _ = manager.generate_item_chunks(
+        "token" if token_mode else "line",
+        config.tokens_limit if token_mode else config.lines_limit,
+        config.pre_line_counts,
+        TaskType.TRANSLATION,
+        chunk_soft_limit_extra_lines=config.chunk_soft_limit_extra_lines,
+        line_split_optimization_mode=config.line_split_optimization_mode,
+    )
+    source = get_source_language_for_file(config.source_language, config.target_language, [])
+    summaries = [page["page_summary"][:1024] for page in previous if page["page_summary"]]
+    for number, (chunk, context) in enumerate(zip(chunks, contexts, strict=True), 1):
+        task = TranslatorTask(config, executor.plugin_manager, executor.request_limiter, source)
+        task.task_id = f"page-{number}"
+        task.file_path_full = file.storage_path
+        task.set_items(chunk)
+        task.set_previous_items(context)
+        before, after = executor._build_character_recall_window(file.storage_path, chunk)
+        hints = [*summaries, *(item.translated_text for item in context[-5:] if item.translated_text)]
+        for index, item in enumerate(chunk, 1):
+            speaker, tone = item.extra["speaker"], item.extra["tone"]
+            if speaker and getattr(config, "character_recall_switch", True):
+                before.append(CacheItem(source_text=speaker))
+            if speaker or tone:
+                hints.append(
+                    json.dumps({"line": index, "speaker": speaker, "tone": tone}, ensure_ascii=False)
+                )
+        task.set_character_recall_items(before, after)
+        task.set_translation_memory_provider(executor.get_translation_memory_references)
+        task.set_source_context_items([CacheItem(source_text=hint) for hint in hints])
+        task.prepare(config.target_platform)
+        yield task
+
+
+def _checked_lines(task, content):
+    from ModuleFolders.Domain.ResponseChecker.ResponseChecker import ResponseChecker
+    from ModuleFolders.Domain.ResponseExtractor.ResponseExtractor import ResponseExtractor
+
+    source = task.source_text_dict
+    extracted = ResponseExtractor.text_extraction(task, source, content)
+    if not isinstance(extracted, dict) or len(extracted) != len(task.items):
+        raise Rejected
+    response = ResponseExtractor.normalize_numbered_prefixes(task, extracted, source)
+    passed, _ = ResponseChecker.check_response_content(
+        task,
+        task.config,
+        task.placeholder_order,
+        content,
+        response,
+        source,
+        task.source_lang,
+    )
+    if not passed:
+        raise Rejected
+    numbered = ResponseExtractor.remove_numbered_prefix(task, response, source)
+    restored = task.text_processor.restore_all(
+        task.config,
+        numbered,
+        task.prefix_codes,
+        task.suffix_codes,
+        task.placeholder_order,
+        task.affix_whitespace_storage,
+    )
+    if restored.keys() != source.keys() or any(not value.strip() for value in restored.values()):
+        raise Rejected
+    return [restored[str(index)] for index in range(len(task.items))]
+
+
+def _translate(config, request):
+    from ModuleFolders.Infrastructure.Cache.CacheItem import TranslationStatus
+    from ModuleFolders.Infrastructure.LLMRequester.LLMRequester import LLMRequester
+
+    targets = {}
+    config.apikey_index = request["cursor"] % len(config.apikey_list)
+    for task in _batches(config, request):
+        tokens = task.request_tokens_consume or 0
+        if tokens >= task.request_limiter.max_tokens:
+            raise Rejected
+        while not task.request_limiter.check_limiter(tokens):
+            time.sleep(0.1)
+        # The TUI task's normal completion path posts source and translation to a Web server.
+        # The bridge reuses the host requester and checks without that side effect or hidden retries.
+        platform = config.get_platform_configuration("translationReq")
+        platform["runtime_overrides"].update(retry_count=1, enable_retry_backoff=False)
+        failed, _, content, _, _ = LLMRequester().sent_request(task.messages, task.system_prompt, platform)
+        if failed:
+            raise RuntimeError("Unconfirmed request")
+        if not content:
+            raise Rejected
+        for item, text in zip(task.items, _checked_lines(task, content), strict=True):
+            item.translated_text = text
+            item.translation_status = TranslationStatus.TRANSLATED
+            targets[item.extra["item_id"]] = text
+    return targets
+
+
+def _run(request):
+    from ModuleFolders.Infrastructure.TaskConfig.ConfigProfileService import load_effective_config
+
+    config = _configuration(load_effective_config(create_missing=False), request)
+    digest = _fingerprint(config)
+    result = {"version": 1, "rules_digest": digest}
+    if request["operation"] == "translate":
+        if digest != request["rules_digest"]:
+            return 3, None
+        try:
+            result["targets"] = _translate(config, request)
+            result["cursor"] = config.apikey_index
+        except Rejected:
+            return 4, None
+        except Exception:
+            return 5, None
+    return 0, result
+
+
+def main():
+    # Keep imported host diagnostics off the protocol stream, including direct descriptor writes.
+    output = os.dup(sys.stdout.fileno())
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    logging.disable(logging.CRITICAL)
+    sys.path.insert(0, str(Path.cwd()))
+    with os.fdopen(output, "wb") as stream:
+        try:
+            request = json.load(sys.stdin)
+            if request["version"] != 1 or request["operation"] not in {"describe", "translate"}:
+                return 2
+            status, result = _run(request)
+        except Exception:
+            return 2
+        if result is not None:
+            stream.write(json.dumps(result, ensure_ascii=False, allow_nan=False).encode())
+        return status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

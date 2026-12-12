@@ -1,0 +1,334 @@
+"""Durable Mode A attempts. Never hold a database transaction across a provider call."""
+
+from __future__ import annotations
+
+import json
+import os
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import Field
+
+from .errors import DomainError
+from .models import Digest, Id, JobState, JobSummary, Model, Nonempty
+from .storage import encode, identifier, now
+
+if TYPE_CHECKING:
+    from .store import ProjectStore
+
+FINISHED = {"completed", "needs_review"}
+UNRESOLVED = ("submitting", "unknown")
+
+
+class Options(Model):
+    vision_model: Nonempty
+    until: Literal["recognize", "translate", "review"] = "review"
+    volume_index: int = Field(ge=1, le=1000000)
+    max_calls: int = Field(ge=1, le=100000)
+    retries: int = Field(ge=0, le=3, default=1)
+    accept_passed: bool = False
+    replan: bool = False
+    redraw: bool = False
+    mask_id: Id | None = None
+    strip_height: int | None = Field(default=None, ge=512, le=16384)
+
+
+class Attempt(Model):
+    seq: int
+    page_id: Id
+    stage: str
+    status: Literal["submitting", "done", "unknown", "skipped", "retry_authorized", "error"]
+    error: str | None
+    started: str
+    finished: str | None
+    fingerprint: Digest
+
+
+class JobDetails(JobSummary):
+    options: Options
+    results: dict[Id, dict]
+    attempts: list[Attempt]
+    reports: list[dict]
+    cancel_requested: bool
+
+
+class Cancellation(Model):
+    id: Id
+    cancel_requested: bool
+
+
+class Job(Model):
+    id: Id
+    options: Options
+    pages: list[Id]
+    status: JobState
+    stage: str = "start"
+    page_id: Id | None = None
+    calls: int = 0
+    error: str | None = None
+    updated_at: str
+    results: dict[Id, dict] = Field(default_factory=dict)
+
+    def summary(self):
+        return {
+            "id": self.id,
+            "status": self.status,
+            "page_id": self.page_id,
+            "stage": self.stage,
+            "calls": self.calls,
+            "max_calls": self.options.max_calls,
+            "error": self.error,
+            "total": len(self.pages),
+            "finished": len(self.results),
+            "updated_at": self.updated_at,
+        }
+
+
+def summaries(conn) -> list[dict]:
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone():
+        return []
+    return [
+        json.loads(row[0]) for row in conn.execute("SELECT summary FROM jobs ORDER BY updated DESC LIMIT 50")
+    ]
+
+
+@contextmanager
+def exclusive(project: ProjectStore):
+    """A process lock is released on crashes, unlike an in-database 'running' flag."""
+    lock = project.root / ".pipeline.lock"
+    if lock.is_symlink() or lock.is_junction():
+        raise DomainError("UNSAFE_PATH", "Expected a regular lock file", 422)
+    with lock.open("a+b") as handle:
+        try:
+            handle.seek(0)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise DomainError("PROJECT_BUSY", "Another pipeline is processing this project") from None
+        yield
+
+
+class Journal:
+    def __init__(self, project: ProjectStore):
+        self.project = project
+
+    def initialize(self):
+        with self.project.connect(write=True) as conn:
+            conn.execute("""CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY, body TEXT NOT NULL, summary TEXT NOT NULL, updated TEXT NOT NULL,
+                cancelled INTEGER NOT NULL DEFAULT 0)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS attempts (
+                seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL REFERENCES jobs(id),
+                page_id TEXT NOT NULL, stage TEXT NOT NULL, fingerprint TEXT NOT NULL,
+                status TEXT NOT NULL, error TEXT, result TEXT, started TEXT NOT NULL, finished TEXT)""")
+            conn.execute("""CREATE TABLE IF NOT EXISTS reports (
+                job_id TEXT NOT NULL REFERENCES jobs(id),page_id TEXT NOT NULL,round INTEGER NOT NULL,
+                body TEXT NOT NULL, PRIMARY KEY(job_id,page_id,round))""")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS stage_cache ON attempts(page_id,stage,fingerprint,status)"
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS by_job ON attempts(job_id,seq)")
+
+    @staticmethod
+    def _read(conn, job_id: str) -> Job:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone():
+            row = conn.execute("SELECT body FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row:
+                return Job.model_validate_json(row[0])
+        raise DomainError("JOB_NOT_FOUND", "No such job in this project", 404)
+
+    def get(self, job_id: str) -> Job:
+        with self.project.connect() as conn:
+            return self._read(conn, job_id)
+
+    def details(self, job_id: str) -> dict:
+        with self.project.connect() as conn:
+            job = self._read(conn, job_id)
+            attempts = [
+                dict(row)
+                for row in conn.execute(
+                    """SELECT seq,page_id,stage,status,error,started,finished,fingerprint
+                   FROM attempts WHERE job_id=? ORDER BY seq""",
+                    (job_id,),
+                )
+            ]
+            cancelled = conn.execute("SELECT cancelled FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+            reports = [
+                json.loads(row[0])
+                for row in conn.execute("SELECT body FROM reports WHERE job_id=? ORDER BY rowid", (job_id,))
+            ]
+        return {
+            **job.summary(),
+            "options": job.options.model_dump(),
+            "results": job.results,
+            "reports": reports,
+            "attempts": attempts,
+            "cancel_requested": bool(cancelled),
+        }
+
+    def report(self, job: Job, round_index: int, data: dict):
+        body = {"page_id": job.page_id, "round": round_index, **data}
+        with self.project.connect(write=True) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO reports VALUES (?,?,?,?)",
+                (job.id, job.page_id, round_index, encode(body)),
+            )
+
+    def transcript(self, job_id: str, page_id: str):
+        job = self.get(job_id)
+        fingerprint = job.results.get(page_id, {}).get("transcript")
+        if fingerprint:
+            data = self.cached(page_id, "recognize", fingerprint)
+            if data is not None:
+                return data
+        with self.project.connect() as conn:
+            row = conn.execute(
+                "SELECT result FROM attempts WHERE job_id=? AND page_id=? AND stage='recognize' AND status='done' ORDER BY seq DESC LIMIT 1",
+                (job.id, page_id),
+            ).fetchone()
+        if row:
+            return json.loads(row[0])
+        raise DomainError("TRANSCRIPT_NOT_FOUND", "No completed recognition in this job for this page", 404)
+
+    def _save(self, conn, job: Job):
+        job.updated_at = now()
+        summary = job.summary()
+        conn.execute(
+            """INSERT INTO jobs(id,body,summary,updated) VALUES (?,?,?,?)
+                     ON CONFLICT(id) DO UPDATE SET body=excluded.body,summary=excluded.summary,updated=excluded.updated""",
+            (job.id, job.model_dump_json(), encode(summary), job.updated_at),
+        )
+        pid = self.project.project_id
+        self.project.emit(conn, pid, "job.changed", pid, summary)
+
+    def save(self, job: Job):
+        with self.project.connect(write=True) as conn:
+            self._save(conn, job)
+
+    def start(self, options: Options, pages: list[str]) -> Job:
+        self.initialize()
+        if not pages:
+            raise DomainError("PROJECT_EMPTY", "No pages selected", 422)
+        job = Job(id=identifier("job"), options=options, pages=pages, status="running", updated_at=now())
+        with self.project.connect(write=True) as conn:
+            pending = conn.execute(
+                "SELECT job_id FROM attempts WHERE status IN (?,?) LIMIT 1", UNRESOLVED
+            ).fetchone()
+            if pending:
+                raise DomainError(
+                    "OUTCOME_UNKNOWN",
+                    "Resolve the prior job before starting another",
+                    details={"job_id": pending[0]},
+                )
+            self._save(conn, job)
+        return job
+
+    def skip_unknown(self, job_id: str) -> Job:
+        """Close an uncertain attempt without submitting a replacement, under the caller's project lock."""
+        job = self.get(job_id)
+        with self.project.connect(write=True) as conn:
+            pending = conn.execute(
+                "SELECT page_id FROM attempts WHERE job_id=? AND status IN (?,?)",
+                (job.id, *UNRESOLVED),
+            ).fetchall()
+            if not pending:
+                raise DomainError("NO_PENDING_ATTEMPT", "This job has no unresolved request")
+            for row in pending:
+                job.results[row[0]] = {"state": "needs_review", "issues": ["outcome_unknown_skipped"]}
+            conn.execute(
+                "UPDATE attempts SET status='skipped',finished=? WHERE job_id=? AND status IN (?,?)",
+                (now(), job.id, *UNRESOLVED),
+            )
+            job.error = None
+            job.status = "needs_review" if len(job.results) == len(job.pages) else "paused"
+            self._save(conn, job)
+        return job
+
+    def resume(self, job_id: str, *, retry_unknown=False, max_calls=None) -> Job:
+        job = self.get(job_id)
+        if job.status in FINISHED:
+            raise DomainError("JOB_FINISHED", "Start a new job to process a completed volume again")
+        if max_calls is not None:
+            if max_calls <= job.options.max_calls:
+                raise DomainError("BUDGET_INVALID", "A new call limit must increase the prior limit", 422)
+            job.options = Options.model_validate({**job.options.model_dump(), "max_calls": max_calls})
+        with self.project.connect(write=True) as conn:
+            pending = conn.execute(
+                "SELECT job_id FROM attempts WHERE status IN (?,?) LIMIT 1", UNRESOLVED
+            ).fetchone()
+            if pending and (pending[0] != job.id or not retry_unknown):
+                raise DomainError(
+                    "OUTCOME_UNKNOWN",
+                    "Check prior billing before explicitly authorizing a retry",
+                    details={"job_id": pending[0]},
+                )
+            conn.execute(
+                """UPDATE attempts SET status='retry_authorized',finished=?
+                            WHERE job_id=? AND status IN (?,?)""",
+                (now(), job.id, *UNRESOLVED),
+            )
+            conn.execute("UPDATE jobs SET cancelled=0 WHERE id=?", (job.id,))
+            job.status, job.error = "running", None
+            self._save(conn, job)
+        return job
+
+    def cancel(self, job_id: str):
+        with self.project.connect(write=True) as conn:
+            job = self._read(conn, job_id)
+            if job.status != "running":
+                raise DomainError("JOB_INACTIVE", "This job is not running")
+            conn.execute("UPDATE jobs SET cancelled=1 WHERE id=?", (job_id,))
+            self.project.emit(
+                conn,
+                self.project.project_id,
+                "job.changed",
+                self.project.project_id,
+                {**job.summary(), "cancel_requested": True},
+            )
+
+    def checkpoint(self, job: Job):
+        with self.project.connect() as conn:
+            if conn.execute("SELECT cancelled FROM jobs WHERE id=?", (job.id,)).fetchone()[0]:
+                raise DomainError("CANCELLED", "Job cancelled between stages")
+
+    def cached(self, page_id: str, stage: str, fingerprint: str) -> dict | None:
+        with self.project.connect() as conn:
+            row = conn.execute(
+                """SELECT result FROM attempts WHERE page_id=? AND stage=?
+                               AND fingerprint=? AND status='done' ORDER BY seq DESC LIMIT 1""",
+                (page_id, stage, fingerprint),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def begin(self, job: Job, stage: str, fingerprint: str) -> int:
+        if job.calls >= job.options.max_calls:
+            raise DomainError("BUDGET_EXHAUSTED", "Stage call budget reached")
+        with self.project.connect(write=True) as conn:
+            if conn.execute("SELECT cancelled FROM jobs WHERE id=?", (job.id,)).fetchone()[0]:
+                raise DomainError("CANCELLED", "Job cancelled between stages")
+            job.calls += 1
+            job.stage = stage
+            row = conn.execute(
+                """INSERT INTO attempts(job_id,page_id,stage,fingerprint,status,started)
+                         VALUES (?,?,?,?,'submitting',?)""",
+                (job.id, job.page_id, stage, fingerprint, now()),
+            )
+            self._save(conn, job)
+            return row.lastrowid
+
+    def finish(self, seq: int, *, result: dict | None = None, error: str | None = None):
+        state = "done" if error is None else "unknown" if error == "OUTCOME_UNKNOWN" else "error"
+        with self.project.connect(write=True) as conn:
+            row = conn.execute(
+                """UPDATE attempts SET status=?,result=?,error=?,finished=?
+                          WHERE seq=? AND status='submitting'""",
+                (state, encode(result) if result is not None else None, error, now(), seq),
+            )
+            if row.rowcount != 1:
+                raise DomainError("RECEIPT_CONFLICT", "Attempt already closed")

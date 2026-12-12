@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 from .errors import DomainError
+from .jobs import summaries
 from .models import (
     MAX_IMPORT_PAGES,
     Asset,
@@ -18,6 +19,7 @@ from .models import (
     Project,
     RevisionRequest,
 )
+from .planning import CONTEXT_PAGES, HostScript, context_digest
 from .review import apply_review
 from .storage import EventStore, encode, identifier, now, publish_directory
 
@@ -109,6 +111,7 @@ class ProjectStore(EventStore):
                 project=project,
                 pages=[pages[key] for key in project.page_order],
                 snapshot_cursor=self.cursor(conn, project_id),
+                tasks=summaries(conn),
             )
 
     @staticmethod
@@ -121,6 +124,22 @@ class ProjectStore(EventStore):
     def page(self, page_id: str) -> Page:
         with self.connect() as conn:
             return self._page(conn, page_id)
+
+    @classmethod
+    def _previous(cls, conn, project: Project, page_id: str):
+        index = project.page_order.index(page_id)
+        return [
+            script
+            for key in project.page_order[max(0, index - CONTEXT_PAGES) : index]
+            if (script := cls._page(conn, key).script)
+        ]
+
+    def previous(self, page_id: str):
+        with self.connect() as conn:
+            project, _ = self._document(conn)
+            if page_id not in project.page_order:
+                raise DomainError("PAGE_NOT_FOUND", "Page not found", 404)
+            return self._previous(conn, project, page_id)
 
     @staticmethod
     def _asset(conn, asset_id: str) -> Asset:
@@ -156,6 +175,12 @@ class ProjectStore(EventStore):
                 pages.append(item.model_dump())
             return {"remove": [page["id"] for page in pages]}, {"insert": pages}
         if action in {"script", "candidate", "accept", "text_presence"} and page:
+            if isinstance(request, HostScript) or (page.tracks_context and action == "accept"):
+                binding = request.script if isinstance(request, HostScript) else page.script
+                if binding is None or binding.context_digest != context_digest(
+                    ProjectStore._previous(conn, project, page.id)
+                ):
+                    raise DomainError("CONTEXT_STALE", "Earlier page context changed")
             original = page.model_dump()
             asset = ProjectStore._asset(conn, request.asset_id) if action == "candidate" else None
             updated = apply_review(page, request, action, asset)

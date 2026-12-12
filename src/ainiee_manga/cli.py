@@ -32,6 +32,14 @@ def _parser() -> argparse.ArgumentParser:
     server = commands.add_parser("serve", help="run the authenticated loopback worker")
     server.add_argument("--data-dir", type=Path, required=True)
     server.add_argument("--port", type=int, default=8767)
+    server.add_argument("--web-host-root", type=Path, help="enable web jobs using this trusted host")
+    server.add_argument("--vision-model", help="vision model for explicitly enabled web jobs")
+
+    web = commands.add_parser("webui", help="run this worker and a trusted local WebUI together")
+    web.add_argument("--host-root", type=Path, required=True)
+    web.add_argument("--data-dir", type=Path, required=True)
+    web.add_argument("--port", type=int, default=8000)
+    web.add_argument("--vision-model", help="enable confirmed cloud jobs for this session")
 
     create = commands.add_parser("import", help="create a new .amproj from images, a folder, ZIP or CBZ")
     create.add_argument("source", type=Path)
@@ -76,6 +84,9 @@ def _parser() -> argparse.ArgumentParser:
     strips = project_command("strips", "plan text-aware slices in oriented page coordinates", page=True)
     strips.add_argument("--max-height", type=int, default=2048)
     strips.add_argument("--overlap", type=int, default=128)
+    from .mode_cli import add_commands
+
+    add_commands(project_command)
     return parser
 
 
@@ -87,7 +98,19 @@ def _serve(args):
     token = os.environ.get("AINIEE_MANGA_TOKEN", "")
     if not 1 <= args.port <= 65535:
         raise DomainError("PORT_INVALID", "Choose a port from 1 to 65535")
-    uvicorn.run(create_app(args.data_dir, token), host="127.0.0.1", port=args.port, access_log=False)
+    from .desk import WebExecution
+
+    execution = None
+    if args.web_host_root or args.vision_model:
+        if not args.web_host_root or not args.vision_model:
+            raise DomainError("OPTIONS_REQUIRED", "Specify both --web-host-root and --vision-model", 422)
+        execution = WebExecution(host_root=args.web_host_root.resolve(), vision_model=args.vision_model)
+    uvicorn.run(
+        create_app(args.data_dir, token, execution=execution),
+        host="127.0.0.1",
+        port=args.port,
+        access_log=False,
+    )
 
 
 def _new_project(args):
@@ -107,6 +130,9 @@ def _new_project(args):
 
 
 def _status(snapshot):
+    from .planning import stale_pages
+
+    stale = stale_pages(snapshot.pages)
     return {
         "project_id": snapshot.project.id,
         "revision": snapshot.project.revision,
@@ -114,6 +140,7 @@ def _status(snapshot):
         "pages": [
             {
                 "page_id": page.id,
+                "context_stale": page.id in stale,
                 "revision": page.revision,
                 "size": page.size.model_dump(),
                 "source_sha256": page.source.content_hash,
@@ -174,6 +201,10 @@ def _edit(project, args):
 
 
 def _run(args):
+    if args.command == "webui":
+        from .webui import serve_webui
+
+        return serve_webui(args.host_root, args.data_dir, args.port, args.vision_model)
     if args.command == "serve":
         return _serve(args)
     if args.project.suffix.lower() != ".amproj":
@@ -199,7 +230,11 @@ def _run(args):
         from .export import export_volume
 
         return {"pages_exported": export_volume(project, args.destination)}
-    return _edit(project, args)
+    if args.command in {"set-script", "no-text", "candidate", "accept", "undo", "redo"}:
+        return _edit(project, args)
+    from .mode_cli import execute
+
+    return execute(project, args)
 
 
 def main(argv=None) -> int:

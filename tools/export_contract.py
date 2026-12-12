@@ -7,6 +7,8 @@ from pathlib import Path
 
 from ainiee_manga.api import create_app
 from ainiee_manga.models import Event, Heartbeat, PageScript, StreamReset
+from ainiee_manga.planning import Transcript, VisionPage
+from ainiee_manga.quality import QAReport
 
 
 def main():
@@ -18,6 +20,9 @@ def main():
     schema = "https://json-schema.org/draft/2020-12/schema"
     outputs = {
         "openapi.json": spec,
+        "transcript.schema.json": {"$schema": schema, **Transcript.model_json_schema()},
+        "observations.schema.json": {"$schema": schema, **VisionPage.model_json_schema()},
+        "qa-report.schema.json": {"$schema": schema, **QAReport.model_json_schema()},
         "events.schema.json": {
             "$schema": schema,
             "title": "AiNiee Manga SSE payloads",

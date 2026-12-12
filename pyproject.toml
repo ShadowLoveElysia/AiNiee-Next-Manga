@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "ainiee-manga"
-version = "0.2.0"
+version = "0.4.0"
 description = "Portable manga projects and local review worker for AiNiee-Next"
 readme = "README.md"
 license = "GPL-3.0-only"
@@ -12,13 +12,14 @@ license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.128,<1",
+    "httpx>=0.28,<1",
     "pillow>=12,<13",
     "pydantic>=2.12,<3",
     "uvicorn>=0.40,<1",
 ]
 
 [dependency-groups]
-dev = ["httpx>=0.28,<1", "jsonschema>=4.23,<5", "ruff>=0.14,<1"]
+dev = ["jsonschema>=4.23,<5", "ruff>=0.14,<1"]
 
 [project.scripts]
 ainiee-manga = "ainiee_manga.cli:main"

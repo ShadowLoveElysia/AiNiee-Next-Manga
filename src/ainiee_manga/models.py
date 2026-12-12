@@ -85,16 +85,22 @@ class Project(CreateProject):
     updated_at: str
 
 
-class ScriptItem(Model):
-    item_id: Id
+class Observation(Model):
     reading_order: int = Field(strict=True, ge=1)
     approx_bbox: tuple[Revision, Revision, Revision, Revision]
     source_text: Text
-    target_text: Text
-    locked: bool = Field(default=False, strict=True)
     block_type: Literal["dialogue", "narration", "sfx", "other"] = "dialogue"
     speaker: str = Field(default="", max_length=200)
     tone: str = Field(default="", max_length=200)
+
+
+class Line(Observation):
+    item_id: Id
+
+
+class ScriptItem(Line):
+    target_text: Text
+    locked: bool = Field(default=False, strict=True)
 
 
 class PageScript(Model):
@@ -116,6 +122,7 @@ class Candidate(Model):
 
 class Page(Model):
     script: PageScript | None = None
+    tracks_context: bool = False
     script_revision: Revision = 0
     script_hash: Digest | None = None
     candidates: list[Candidate] = Field(default_factory=list)
@@ -138,7 +145,7 @@ class Event(Model):
     stream_id: Id
     epoch: Id
     seq: Revision
-    type: Literal["project.created", "project.changed", "project.removed"]
+    type: Literal["project.created", "project.changed", "project.removed", "job.changed"]
     ts: str
     project_id: Id
     data: dict
@@ -157,12 +164,28 @@ class StreamReset(Model):
     reason: Literal["CURSOR_MISMATCH", "CURSOR_AHEAD", "CURSOR_INVALID"]
 
 
+JobState = Literal["running", "completed", "needs_review", "cancelled", "paused", "outcome_unknown", "failed"]
+
+
+class JobSummary(Model):
+    id: Id
+    status: JobState
+    stage: str
+    page_id: Id | None
+    calls: Revision
+    max_calls: Revision
+    error: str | None
+    updated_at: str
+    total: Revision
+    finished: Revision
+
+
 class Bootstrap(Model):
     project: Project
     pages: list[Page]
     snapshot_cursor: str
-    # This milestone has no workers or Agent sessions. These collections are empty.
-    tasks: list[dict] = Field(default_factory=list)
+    tasks: list[JobSummary] = Field(default_factory=list)
+    stale_pages: list[Id] = Field(default_factory=list)
     agent_sessions: list[dict] = Field(default_factory=list)
 
 

@@ -4,11 +4,6 @@
     "ScriptItem": {
       "additionalProperties": false,
       "properties": {
-        "item_id": {
-          "pattern": "^[a-zA-Z0-9_-]{1,128}$",
-          "title": "Item Id",
-          "type": "string"
-        },
         "reading_order": {
           "minimum": 1,
           "title": "Reading Order",
@@ -49,18 +44,6 @@
           "title": "Source Text",
           "type": "string"
         },
-        "target_text": {
-          "maxLength": 16384,
-          "minLength": 1,
-          "pattern": "\\S",
-          "title": "Target Text",
-          "type": "string"
-        },
-        "locked": {
-          "default": false,
-          "title": "Locked",
-          "type": "boolean"
-        },
         "block_type": {
           "default": "dialogue",
           "enum": [
@@ -83,13 +66,30 @@
           "maxLength": 200,
           "title": "Tone",
           "type": "string"
+        },
+        "item_id": {
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$",
+          "title": "Item Id",
+          "type": "string"
+        },
+        "target_text": {
+          "maxLength": 16384,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Target Text",
+          "type": "string"
+        },
+        "locked": {
+          "default": false,
+          "title": "Locked",
+          "type": "boolean"
         }
       },
       "required": [
-        "item_id",
         "reading_order",
         "approx_bbox",
         "source_text",
+        "item_id",
         "target_text"
       ],
       "title": "ScriptItem",
