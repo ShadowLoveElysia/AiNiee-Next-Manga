@@ -15,12 +15,11 @@ from .models import PageScript, Size
 from .planning import VisionPage
 from .storage import encode
 
-_ORIGIN = "https://dmit.toklens.ai"
-_VISION_URL = f"{_ORIGIN}/v1/chat/completions"
-_EDIT_URL = f"{_ORIGIN}/v1/images/edits"
-_EDIT_MODEL = "gpt-image-2.5-sunburst"
-VISION_VERSION = "chat/completions:transcribe-v1"
-EDIT_VERSION = f"images/edits:{_EDIT_MODEL}:script-v1"
+_VISION_URL = os.environ.get("AINIEE_MANGA_VISION_URL", "")
+_EDIT_URL = os.environ.get("AINIEE_MANGA_EDIT_URL", "")
+_EDIT_MODEL = os.environ.get("AINIEE_MANGA_EDIT_MODEL", "")
+VISION_VERSION = f"chat/completions:transcribe-v1:{_VISION_URL}"
+EDIT_VERSION = f"images/edits:script-v1:{_EDIT_URL}:{_EDIT_MODEL}"
 _VISION_KEY = "AINIEE_MANGA_VISION_KEY"
 _EDIT_KEY = "AINIEE_MANGA_EDIT_KEY"
 _MAX_TEXT_BYTES = 4 * 1024**2
@@ -49,11 +48,41 @@ def _credential(name: str) -> str:
     return value
 
 
+def _endpoint(value: str) -> httpx.URL:
+    try:
+        url = httpx.URL(value)
+        if (
+            url.host
+            and (
+                url.scheme == "https"
+                or (url.scheme == "http" and url.host in {"localhost", "127.0.0.1", "::1"})
+            )
+            and url.port != 0
+            and not url.userinfo
+            and not any(c in value for c in ("?", "#", "\\", "@"))
+            and not url.raw_path.startswith(b"//")
+            and str(url) == value
+        ):
+            return url
+    except (httpx.InvalidURL, ValueError):
+        raise DomainError("PROVIDER_ENDPOINT_INVALID", "Invalid model endpoint", 422) from None
+    raise DomainError("PROVIDER_ENDPOINT_INVALID", "Configure a full HTTPS or loopback model endpoint", 422)
+
+
+def _provider_key(*, edit: bool) -> str:
+    _endpoint(_EDIT_URL if edit else _VISION_URL)
+    if _EDIT_URL == _VISION_URL:
+        raise DomainError("PROVIDER_ENDPOINT_INVALID", "Use distinct recognition and editing endpoints", 422)
+    if edit and (not _EDIT_MODEL.strip() or len(_EDIT_MODEL) > 200):
+        raise DomainError("EDIT_MODEL_REQUIRED", "Choose an image editing model", 422)
+    return _credential(_EDIT_KEY if edit else _VISION_KEY)
+
+
 def require_credentials(*, vision: bool, edit: bool) -> None:
     if vision:
-        _credential(_VISION_KEY)
+        _provider_key(edit=False)
     if edit:
-        _credential(_EDIT_KEY)
+        _provider_key(edit=True)
 
 
 def _invalid() -> DomainError:
@@ -107,11 +136,9 @@ def _fetch(request: httpx.Request, timeout: float, limit: int) -> bytes:
 def _post(request: httpx.Request, timeout: float) -> dict:
     if request.method != "POST" or str(request.url) not in (_VISION_URL, _EDIT_URL):
         raise DomainError("PROVIDER_ENDPOINT_INVALID", "Unexpected model endpoint", 422)
-    key_name, limit = (
-        (_VISION_KEY, _MAX_TEXT_BYTES) if str(request.url) == _VISION_URL else (_EDIT_KEY, _MAX_EDIT_JSON)
-    )
-    request.headers["Authorization"] = f"Bearer {_credential(key_name)}"
-    raw = _fetch(request, timeout, limit)
+    edit = str(request.url) == _EDIT_URL
+    request.headers["Authorization"] = f"Bearer {_provider_key(edit=edit)}"
+    raw = _fetch(request, timeout, _MAX_EDIT_JSON if edit else _MAX_TEXT_BYTES)
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
@@ -126,9 +153,11 @@ def _download_request(value: str) -> httpx.Request:
         url = httpx.URL(value)
     except httpx.InvalidURL:
         raise _invalid() from None
+    origin = _endpoint(_EDIT_URL)
     if (
         url.scheme != "https"
-        or url.netloc != httpx.URL(_ORIGIN).netloc
+        or url.scheme != origin.scheme
+        or url.netloc != origin.netloc
         or url.userinfo
         or url.fragment
         or url.raw_path.startswith(b"//")
