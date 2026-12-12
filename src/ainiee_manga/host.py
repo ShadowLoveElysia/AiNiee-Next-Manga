@@ -6,6 +6,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, Literal
@@ -55,6 +56,9 @@ def _environment() -> dict[str, str]:
 
 
 def host_python(root: Path) -> Path:
+    # The managed worker already runs under the host interpreter, including portable desktop installs.
+    if os.environ.get("AINIEE_MANGA_MANAGED_ROOT") == str(root.resolve()) and root.resolve() == Path.cwd():
+        return Path(sys.executable)
     python = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if not python.is_file():
         raise DomainError("HOST_UNAVAILABLE", "Expected AiNiee-Next and its installed .venv", 422)
