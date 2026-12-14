@@ -18,7 +18,12 @@ def _language(value):
     from ModuleFolders.Service.TaskExecutor.TranslatorUtil import map_language_code_to_name
 
     code = value.strip().lower()
-    code = {"chinese": "zh", "zh-hans": "zh-Hans", "zh-hant": "zh-Hant"}.get(code, code)
+    code = {
+        "chinese": "zh",
+        "traditional chinese": "zh-Hant",
+        "zh-hans": "zh-Hans",
+        "zh-hant": "zh-Hant",
+    }.get(code, code)
     return map_language_code_to_name(code)
 
 

@@ -27,6 +27,7 @@ from .models import (
     Asset,
     Bootstrap,
     Capabilities,
+    ChangeLanguages,
     ConfirmTextPresence,
     CreateProject,
     EditResult,
@@ -177,6 +178,10 @@ def create_app(data_dir: Path, token: str, *, execution: WebExecution | None = N
     @app.patch("/v1/projects/{project_id}", response_model=EditResult)
     def rename(project_id: str, body: RenameProject):
         return store.edit(project_id, body, "rename")
+
+    @app.patch("/v1/projects/{project_id}/languages", response_model=EditResult)
+    def change_languages(project_id: str, body: ChangeLanguages):
+        return store.edit(project_id, body, "languages")
 
     @app.get("/v1/projects/{project_id}/pages/{page_id}", response_model=Page)
     def page(project_id: str, page_id: str):

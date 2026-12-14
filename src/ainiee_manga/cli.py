@@ -141,6 +141,7 @@ def _status(snapshot):
             {
                 "page_id": page.id,
                 "context_stale": page.id in stale,
+                "language_stale": page.language_stale,
                 "revision": page.revision,
                 "size": page.size.model_dump(),
                 "source_sha256": page.source.content_hash,

@@ -75,7 +75,7 @@ def _selection(project, args):
         page
         for page in selected
         if page.text_presence != "none_confirmed"
-        and (args.replan or not page.script or args.until == "recognize")
+        and (args.replan or not page.script or page.language_stale or args.until == "recognize")
     ]
     rendering = [
         page

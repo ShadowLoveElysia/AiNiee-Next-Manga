@@ -86,7 +86,10 @@ def context_digest(previous: Sequence[PageScript]) -> str:
 
 def context_stale(page: Page, previous: Sequence[PageScript]) -> bool:
     return bool(
-        page.tracks_context and page.script and page.script.context_digest != context_digest(previous)
+        not page.language_stale
+        and page.tracks_context
+        and page.script
+        and page.script.context_digest != context_digest(previous)
     )
 
 
@@ -94,7 +97,10 @@ def stale_pages(pages: Sequence[Page]) -> set[str]:
     return {
         page.id
         for i, page in enumerate(pages)
-        if context_stale(page, [p.script for p in pages[max(0, i - CONTEXT_PAGES) : i] if p.script])
+        if context_stale(
+            page,
+            [p.script for p in pages[max(0, i - CONTEXT_PAGES) : i] if p.script and not p.language_stale],
+        )
     }
 
 

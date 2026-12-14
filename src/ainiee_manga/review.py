@@ -48,25 +48,33 @@ def _validated_script(page: Page, request: SetScript) -> PageScript:
     return script.model_copy(update={"items": sorted(script.items, key=lambda item: item.reading_order)})
 
 
+def invalidate_render(page: Page) -> dict:
+    return {
+        "candidates": [item.model_copy(update={"status": "stale"}) for item in page.candidates],
+        "active_page_final": None,
+        "presentation": "source",
+        "display_mode": "source",
+        "render_stale": bool(page.candidates),
+    }
+
+
 def _set_script(page: Page, request: SetScript) -> Page:
     script = _validated_script(page, request)
-    if page.script == script:
+    translated = isinstance(request, HostScript)
+    if page.script == script and not (translated and page.language_stale):
         return page
     return page.model_copy(
         update={
             "script": script,
-            "tracks_context": isinstance(request, HostScript)
+            "tracks_context": translated
             or bool(
                 page.tracks_context and page.script and page.script.context_digest == script.context_digest
             ),
             "script_hash": _digest(script),
             "script_revision": page.script_revision + 1,
             "text_presence": "detected",
-            "candidates": [item.model_copy(update={"status": "stale"}) for item in page.candidates],
-            "active_page_final": None,
-            "presentation": "source",
-            "display_mode": "source",
-            "render_stale": bool(page.candidates),
+            "language_stale": page.language_stale and not translated,
+            **invalidate_render(page),
         }
     )
 
@@ -136,6 +144,8 @@ def apply_review(
 ) -> Page:
     if action == "script" and isinstance(request, SetScript):
         return _set_script(page, request)
+    if page.language_stale and action in {"candidate", "accept"}:
+        raise DomainError("CANDIDATE_STALE", "Translate the page in the current project languages first")
     if action == "candidate" and isinstance(request, AddCandidate):
         return _add_candidate(page, request, asset)
     if action == "accept" and isinstance(request, AcceptCandidate):
@@ -155,6 +165,7 @@ def export_asset_id(page: Page) -> str:
         and page.script.page_id == page.id
         and page.script.source_sha256 == page.source.content_hash
         and _digest(page.script) == page.script_hash
+        and not page.language_stale
         and not page.render_stale
         and page.presentation == "page_final"
     ):

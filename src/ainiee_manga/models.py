@@ -41,6 +41,7 @@ class Capability(Model):
 class Capabilities(Model):
     stages: dict[str, Capability]
     agent: dict[str, Capability]
+    can_edit_languages: bool = True
     render_incremental: bool = False
     export_formats: list[str] = Field(default_factory=list)
     export_transports: list[str] = Field(default_factory=list)
@@ -70,7 +71,12 @@ class Asset(Model):
     url: str
 
 
-class CreateProject(Model):
+class ProjectLanguages(Model):
+    source_language: Nonempty
+    target_language: Nonempty
+
+
+class CreateProject(ProjectLanguages):
     name: Nonempty
     source_language: Nonempty = "auto"
     target_language: Nonempty = "Chinese"
@@ -139,6 +145,7 @@ class Page(Model):
     active_page_final: Id | None = None
     traditional_render: Id | None = None
     render_stale: bool = False
+    language_stale: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class Event(Model):
@@ -201,6 +208,10 @@ class RevisionRequest(Model):
 
 class RenameProject(RevisionRequest):
     name: Nonempty
+
+
+class ChangeLanguages(RevisionRequest, ProjectLanguages):
+    pass
 
 
 class ConfirmTextPresence(RevisionRequest):

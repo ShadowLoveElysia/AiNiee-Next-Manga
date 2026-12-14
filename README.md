@@ -171,6 +171,7 @@ $review.candidates
 
 服务只监听 `127.0.0.1`，拒绝带 Origin 的浏览器请求，使用单用户 Bearer 鉴权。每个目录只运行一个服务。启动时索引目录下的直属 `*.amproj`。服务运行期间通过 CLI 新建或移动工程后，重启服务重新发现。索引可重建，各工程保留自身的修订、回执和事件。
 
+- 工作台可根据 `can_edit_languages` 判断是否支持修改翻译方向。通过 `PATCH /v1/projects/{project_id}/languages` 一起提交 `source_language`、`target_language`、`expected_revision` 和 `client_edit_id`。修改仅影响本工程，运行中不可改。旧译稿和锁定台词保留，候选图及已采纳图过期，下一次翻译将重新处理标为 `language_stale` 的页面。可在历史记录中撤销这次修改。
 - 通过 `/v1/health` 与 `/v1/capabilities` 检查版本和能力。工作台通过 `pages:batch` 批量加入已上传资产，使用 `export.cbz` 下载整卷。切片规划、快照与 PNG 目录导出继续从本机 CLI 执行。
 - 工程 bootstrap 的 `tasks` 提供最近 50 条任务摘要。通过 `job.changed` 跟踪进度，使用 `GET /v1/projects/{project_id}/jobs/{job_id}` 查询详情，使用 `POST /v1/projects/{project_id}/jobs/{job_id}:cancel` 请求取消。`POST /v1/projects/{project_id}/jobs` 默认禁用。启用后仍需携带当前快照游标和明确授权，任务参数不允许指定宿主执行路径。
 - HTTP 接口支持分步上传原始字节、添加页面、提交脚本、登记和采纳候选。使用 `client_edit_id` 与 `expected_revision` 提交编辑。单页图像使用资产返回的 `url` 和 `working_url` 获取。

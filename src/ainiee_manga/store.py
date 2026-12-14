@@ -3,14 +3,16 @@
 import hashlib
 import json
 import re
+from contextlib import nullcontext
 from pathlib import Path
 
 from .errors import DomainError
-from .jobs import summaries
+from .jobs import exclusive, summaries
 from .models import (
     MAX_IMPORT_PAGES,
     Asset,
     Bootstrap,
+    ChangeLanguages,
     CreateProject,
     EditResult,
     History,
@@ -20,7 +22,7 @@ from .models import (
     RevisionRequest,
 )
 from .planning import CONTEXT_PAGES, HostScript, context_digest
-from .review import apply_review
+from .review import apply_review, invalidate_render
 from .storage import EventStore, encode, identifier, now, publish_directory
 
 SCHEMA_VERSION = 1
@@ -129,9 +131,9 @@ class ProjectStore(EventStore):
     def _previous(cls, conn, project: Project, page_id: str):
         index = project.page_order.index(page_id)
         return [
-            script
+            page.script
             for key in project.page_order[max(0, index - CONTEXT_PAGES) : index]
-            if (script := cls._page(conn, key).script)
+            if (page := cls._page(conn, key)).script and not page.language_stale
         ]
 
     def previous(self, page_id: str):
@@ -158,8 +160,30 @@ class ProjectStore(EventStore):
             conn.execute("INSERT OR IGNORE INTO assets VALUES (?,?)", (asset.id, asset.model_dump_json()))
             return self._asset(conn, asset.id)
 
+    @classmethod
+    def _languages(cls, conn, project: Project, request: ChangeLanguages):
+        fields = {"source_language", "target_language"}
+        before = {"languages": project.model_dump(include=fields), "renders": {}}
+        after = {"languages": request.model_dump(include=fields), "renders": {}}
+        if before == after:
+            return before, after
+        # Keep only the affected review fields in history, never a second copy of the whole script.
+        for key in project.page_order:
+            page = cls._page(conn, key)
+            if not page.script:
+                continue
+            changes = invalidate_render(page)
+            fields = set(changes)
+            before["renders"][key] = dict(page.model_dump(include=fields), language_stale=page.language_stale)
+            after["renders"][key] = dict(
+                page.model_copy(update=changes).model_dump(include=fields), language_stale=True
+            )
+        return before, after
+
     @staticmethod
     def _changes(conn, project, request, action, page):
+        if action == "languages" and isinstance(request, ChangeLanguages):
+            return ProjectStore._languages(conn, project, request)
         if action == "rename":
             return {"name": project.name}, {"name": request.name}
         if action in {"import", "import_many"}:
@@ -200,7 +224,8 @@ class ProjectStore(EventStore):
                 }
             ).encode()
         ).hexdigest()
-        with self.connect(write=True) as conn:
+        lock = exclusive(self) if action in {"languages", "undo", "redo"} else nullcontext()
+        with lock, self.connect(write=True) as conn:
             receipt = conn.execute(
                 "SELECT digest,result FROM receipts WHERE edit_id=?", (request.client_edit_id,)
             ).fetchone()
@@ -211,6 +236,8 @@ class ProjectStore(EventStore):
                     )
                 return EditResult.model_validate_json(receipt["result"])
             project, position = self._document(conn)
+            if project.read_only:
+                raise DomainError("PROJECT_READ_ONLY", "This project is read-only", 403)
             page = self._page(conn, page_id) if page_id is not None else None
             actual = page.revision if page else project.revision
             if actual != request.expected_revision:
@@ -232,7 +259,11 @@ class ProjectStore(EventStore):
                 step = None
                 if change != before:
                     step = identifier("edit")
-                    touched = before.get("remove", []) or ([page_id] if page_id else [])
+                    touched = (
+                        before.get("remove")
+                        or list(before.get("renders", {}))
+                        or ([page_id] if page_id else [])
+                    )
                     if action == "import":
                         page_id = touched[0]
                     conn.execute("DELETE FROM history WHERE idx>?", (position,))
@@ -279,7 +310,15 @@ class ProjectStore(EventStore):
             project.page_order.extend(writes)
         if "page" in change:
             writes = {change["page"]["id"]: change["page"]}
+        if "languages" in change:
+            project.source_language = change["languages"]["source_language"]
+            project.target_language = change["languages"]["target_language"]
+            writes = change["renders"]
         for key, body in writes.items():
+            if "renders" in change:
+                body = {**self._page(conn, key).model_dump(), **body}
+                if not body["language_stale"]:
+                    del body["language_stale"]
             body["revision"] = project.revision
             conn.execute("INSERT OR REPLACE INTO pages VALUES (?,?)", (key, encode(body)))
         conn.execute(

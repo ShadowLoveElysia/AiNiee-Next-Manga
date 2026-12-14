@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "AiNiee Manga",
-    "version": "0.4.0"
+    "version": "0.4.1"
   },
   "paths": {
     "/v1/projects/{project_id}/pages:batch": {
@@ -1391,6 +1391,140 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/RenameProject"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EditResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/projects/{project_id}/languages": {
+      "patch": {
+        "summary": "Change Languages",
+        "operationId": "change_languages_v1_projects__project_id__languages_patch",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeLanguages"
               }
             }
           }
@@ -3913,6 +4047,11 @@
             "type": "object",
             "title": "Agent"
           },
+          "can_edit_languages": {
+            "type": "boolean",
+            "title": "Can Edit Languages",
+            "default": true
+          },
           "render_incremental": {
             "type": "boolean",
             "title": "Render Incremental",
@@ -3992,6 +4131,42 @@
         ],
         "title": "Capability"
       },
+      "ChangeLanguages": {
+        "properties": {
+          "source_language": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Source Language"
+          },
+          "target_language": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Target Language"
+          },
+          "client_edit_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,128}$",
+            "title": "Client Edit Id"
+          },
+          "expected_revision": {
+            "type": "integer",
+            "maximum": 9007199254740991.0,
+            "minimum": 0.0,
+            "title": "Expected Revision"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "source_language",
+          "target_language",
+          "client_edit_id",
+          "expected_revision"
+        ],
+        "title": "ChangeLanguages"
+      },
       "ConfirmTextPresence": {
         "properties": {
           "client_edit_id": {
@@ -4025,12 +4200,6 @@
       },
       "CreateProject": {
         "properties": {
-          "name": {
-            "type": "string",
-            "maxLength": 200,
-            "minLength": 1,
-            "title": "Name"
-          },
           "source_language": {
             "type": "string",
             "maxLength": 200,
@@ -4044,6 +4213,12 @@
             "minLength": 1,
             "title": "Target Language",
             "default": "Chinese"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Name"
           }
         },
         "additionalProperties": false,
@@ -4803,6 +4978,11 @@
             "type": "boolean",
             "title": "Render Stale",
             "default": false
+          },
+          "language_stale": {
+            "type": "boolean",
+            "title": "Language Stale",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -4872,12 +5052,6 @@
       },
       "Project": {
         "properties": {
-          "name": {
-            "type": "string",
-            "maxLength": 200,
-            "minLength": 1,
-            "title": "Name"
-          },
           "source_language": {
             "type": "string",
             "maxLength": 200,
@@ -4891,6 +5065,12 @@
             "minLength": 1,
             "title": "Target Language",
             "default": "Chinese"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Name"
           },
           "id": {
             "type": "string",

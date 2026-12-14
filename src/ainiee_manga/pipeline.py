@@ -160,7 +160,7 @@ class Pipeline:
             raise DomainError("CONTEXT_STALE", "Use --replan to review changed context")
         if page.active_page_final and not opts.redraw and not opts.replan:
             return {"state": "accepted", "candidate_id": page.active_page_final}
-        if not page.script or opts.replan:
+        if not page.script or page.language_stale or opts.replan:
             self._prepare_host()
             key, transcript = self._recognize(page)
             result.update(transcript=key, items=len(transcript.items))
