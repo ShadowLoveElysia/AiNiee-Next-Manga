@@ -1,0 +1,237 @@
+"""Local text detection and recognition on normalized page coordinates."""
+
+import os
+from collections.abc import Callable
+from functools import lru_cache
+from importlib.util import find_spec
+from math import ceil, floor
+from pathlib import Path
+from threading import Lock
+
+from PIL import Image
+
+from .errors import DomainError
+from .models import Observation
+from .planning import VisionPage
+from .strips import iter_strips, plan_strips
+
+_LOCK = Lock()
+
+
+def available() -> bool:
+    model = os.environ.get("AINIEE_MANGA_REC_MODEL")
+    return (not model or Path(model).is_file()) and all(
+        find_spec(name) for name in ("rapidocr_onnxruntime", "numpy", "cv2", "onnxruntime")
+    )
+
+
+@lru_cache(maxsize=1)
+def _engine():
+    from rapidocr_onnxruntime import RapidOCR
+
+    model = os.environ.get("AINIEE_MANGA_REC_MODEL")
+    if model and not Path(model).is_file():
+        raise DomainError("OCR_MISSING", "Recognition model not found", 422)
+    return RapidOCR(
+        intra_op_num_threads=2, inter_op_num_threads=1, **({"rec_model_path": model} if model else {})
+    )
+
+
+def _detect(tile, regions_only=False):
+    try:
+        with _LOCK:
+            engine = _engine()
+            try:
+                rows, _ = engine(tile, use_cls=False, use_rec=False) if regions_only else engine(tile)
+            except Exception as exc:
+                raise DomainError("OCR_FAILED", "Local text recognition failed", 422) from exc
+        return rows or []
+    except DomainError:
+        raise
+    except (OSError, ImportError, ValueError, RuntimeError, AssertionError) as exc:
+        raise DomainError("OCR_MISSING", "Cannot initialize local OCR", 422) from exc
+
+
+def _margin_label(image, box, text):
+    """Ignore isolated folios and headings separated from the artwork by a panel rule."""
+    x, y, r, b = box
+    w, h = image.size
+    if y > h * 0.94 and (r < w * 0.22 or x > w * 0.78) and r - x < w * 0.075 and b - y < h * 0.04:
+        left, right = (0, w // 2) if x < w // 2 else (w // 2, w)
+        return (not text or text.isdecimal()) and _panel_rule(image, max(0, y - h // 18), y, left, right)
+    return b < h * 0.07 and r - x > 4 * (b - y) and _panel_rule(image, b, min(h, b + h // 35))
+
+
+def _panel_rule(image, top, bottom, left=0, right=None):
+    if bottom <= top:
+        return False
+    with image.crop((left, top, right or image.width, bottom)) as band:
+        rows = band.convert("L").resize((1, band.height), Image.Resampling.BOX)
+        return rows.getextrema()[0] < 105
+
+
+def _vertical_groups(lines):
+    """Join aligned, similarly sized vertical columns from right to left before recognition."""
+    groups = []
+    for box, text in sorted(lines, key=lambda row: -row[0][0]):
+        x, y, r, b = box
+        w, h = r - x, b - y
+        if h >= w * 1.4:
+            for group in reversed(groups):
+                last = group[-1][0]
+                width = last[2] - last[0]
+                height = last[3] - last[1]
+                if height < 1.4 * width or not 0.56 * width <= w <= 1.8 * width:
+                    continue
+                if not -min(w, width) * 0.35 <= last[0] - r <= min(w, width) * 0.52:
+                    continue
+                if abs(y - last[1]) > max(w, width) * 0.75 or min(b, last[3]) - max(y, last[1]) < 0.66 * min(
+                    h, height
+                ):
+                    continue
+                group.append((box, text))
+                break
+            else:
+                groups.append([(box, text)])
+        else:
+            groups.append([(box, text)])
+    for group in groups:
+        x, y, r, b = zip(*(row[0] for row in group), strict=True)
+        yield (min(x), min(y), max(r), max(b)), "".join(row[1] for row in group)
+
+
+def _reading_order(items, language):
+    # Cluster by line height before sorting across the page. Japanese panels read right to left.
+    rtl = language.casefold() in {"ja", "japanese", "日本語", "日语"}
+    ordered = []
+    band = []
+    boundary = -1
+    for box, text in sorted(items, key=lambda row: row[0][1]):
+        if box[1] >= boundary:
+            ordered.extend(sorted(band, key=lambda row: row[0][0], reverse=rtl))
+            band = []
+            boundary = box[1] + max(1, min(box[3] - box[1], box[2] - box[0]) // 2)
+        band.append((box, text))
+    ordered.extend(sorted(band, key=lambda row: row[0][0], reverse=rtl))
+    return ordered
+
+
+def _lettering_area(image, box):
+    """Allow new vertical detections to use adjacent empty paper, never an outline or another glyph."""
+    x, y, r, b = box
+    w, h = r - x, b - y
+    extra = min(80, w, max(0, (int(h * 0.72) - w) // 2), x, image.width - r)
+    if extra < 4:
+        return box
+    with image.crop((x - extra, y, r + extra, b)) as band:
+        gray = band.convert("L")
+        # Require continuous blank columns on both sides, leaving clearance for the balloon border.
+        dark = gray.point([255 if p < 217 else 0 for p in range(256)])
+        left = dark.crop((0, 0, extra, h)).getbbox()
+        right = dark.crop((extra + w, 0, extra * 2 + w, h)).getbbox()
+        pad = max(0, min(extra - left[2] if left else extra, right[0] if right else extra) - 3)
+    return x - pad, y, r + pad, b
+
+
+def _adjacent_punctuation(image, box):
+    # Detectors often stop before a pair of narrow dashes, or after a leading vertical ellipsis.
+    x, y, r, b = box
+    width = r - x
+    if b - y < width * 1.6 or width > 100:
+        return box
+
+    def continuation(top):
+        height = min(round(width * 1.6), y if top else image.height - b)
+        if not height:
+            return 0
+        with image.crop((x, y - height if top else b, r, y if top else b + height)) as part:
+            ink = part.convert("L").point([255 if v < 128 else 0 for v in range(256)])
+            last = -1
+            for j in range(height):
+                if j - last > max(4, width // 3):
+                    break
+                row = height - 1 - j if top else j
+                hit = ink.crop((0, row, width, row + 1)).getbbox()
+                if hit:
+                    if hit[0] < width * 0.22 or hit[2] > width * 0.78 or hit[2] - hit[0] > width * 0.26:
+                        break
+                    last = j
+            return min(height, last + 3) if last > 1 else 0
+
+    return x, y - continuation(True), r, b + continuation(False)
+
+
+def _regions(
+    image: Image.Image,
+    language: str,
+    checkpoint: Callable[[], None] | None = None,
+    *,
+    regions_only: bool,
+):
+    if not available():
+        raise DomainError("OCR_MISSING", "Install RapidOCR for automatic recognition", 422)
+    import numpy as np
+
+    lines = []
+    strips = plan_strips(image, max_height=2048, overlap=128)
+    for part, tile in zip(strips, iter_strips(image, strips), strict=True):
+        if checkpoint:
+            checkpoint()
+        with tile, Image.new("RGB", tile.size, "white") as rgb:
+            rgb.paste(tile, mask=tile.getchannel("A"))
+            if rgb.width > 2400:
+                rgb.thumbnail((2400, 2048))
+            sx, sy = tile.width / rgb.width, tile.height / rgb.height
+            rows = _detect(np.asarray(rgb)[:, :, ::-1].copy(), regions_only)
+        for row in rows:
+            if not regions_only:
+                polygon, raw, confidence = row
+                text = raw.strip()
+                if not text or confidence < 0.5:
+                    continue
+            else:
+                polygon, text = row, ""
+            xs, ys = zip(*polygon, strict=True)
+            left = max(0, floor(min(xs) * sx))
+            top = max(0, part.top + floor(min(ys) * sy))
+            right = min(image.width, ceil(max(xs) * sx))
+            bottom = min(image.height, part.top + ceil(max(ys) * sy))
+            if not (left < right and top < bottom and part.keep_top <= (top + bottom) / 2 < part.keep_bottom):
+                continue
+            if len(lines) >= 1000:
+                raise DomainError("OCR_LIMIT", "Too many text regions", 422)
+            box = (left, top, right, bottom)
+            if not _margin_label(image, box, text):
+                lines.append((box, text))
+            if len(text) > 16384:
+                raise DomainError("OCR_LIMIT", "Too many regions or characters on this page", 422)
+    return _reading_order(_vertical_groups(lines), language)
+
+
+def recognize(
+    image: Image.Image,
+    language: str,
+    checkpoint: Callable[[], None] | None = None,
+    *,
+    read_crop: Callable[[Image.Image], str] | None = None,
+    for_layout: bool = True,
+) -> VisionPage:
+    items = []
+    for box, text in _regions(image, language, checkpoint, regions_only=read_crop is not None):
+        if for_layout:
+            box = _adjacent_punctuation(image, box)
+        if read_crop is not None:
+            if checkpoint:
+                checkpoint()
+            if box == (0, 0, image.width, image.height):
+                raise DomainError("OCR_LIMIT", "Full-page detection cannot be sent as a crop", 422)
+            with image.crop(box) as cropped:
+                text = read_crop(cropped).strip()
+        if not text:
+            continue
+        if len(text) > 16384:
+            raise DomainError("OCR_LIMIT", "Text block too long", 422)
+        if for_layout:
+            box = _lettering_area(image, box)
+        items.append(Observation(reading_order=len(items) + 1, approx_bbox=box, source_text=text))
+    return VisionPage(has_text=bool(items), items=items)

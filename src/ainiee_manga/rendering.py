@@ -11,7 +11,7 @@ from PIL import Image, ImageOps
 
 from .assets import ingest_asset, verified_blob
 from .errors import DomainError
-from .models import AcceptCandidate, AddCandidate, Asset, Page, PageScript
+from .models import AcceptCandidate, AddCandidate, Asset, LocalCandidate, Page, PageScript
 from .planning import VisionPage, digest
 from .providers import EDIT_VERSION, VISION_VERSION
 from .quality import QA_VERSION, assess, compose, validate_mask
@@ -140,9 +140,11 @@ def _render(run: Pipeline, page: Page, original, mask, index, feedback, info) ->
         return ingest_asset(project, BytesIO(_png(result)))
 
 
-def _register(run: Pipeline, page: Page, asset: Asset):
+def _register(run: Pipeline, page: Page, asset: Asset, *, clean_plate: str | None = None):
     current = run.project.page(page.id)
-    request = AddCandidate(
+    candidate_type = LocalCandidate if clean_plate else AddCandidate
+    request = candidate_type(
+        **({"clean_plate": clean_plate} if clean_plate else {}),
         client_edit_id="candidate_"
         + digest([run.job.id, page.id, page.script_hash, page.script_revision, asset.id, current.revision]),
         expected_revision=current.revision,
@@ -163,6 +165,7 @@ def _register(run: Pipeline, page: Page, asset: Asset):
         item
         for item in updated.candidates
         if item.asset_id == asset.id
+        and item.clean_plate == clean_plate
         and item.script_hash == page.script_hash
         and item.script_revision == page.script_revision
     )

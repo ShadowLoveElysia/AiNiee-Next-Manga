@@ -1,4 +1,4 @@
-"""Durable Mode A attempts. Never hold a database transaction across a provider call."""
+"""Durable translation attempts. Never hold a database transaction across a provider call."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from pydantic import Field
 
 from .errors import DomainError
 from .models import Digest, Id, JobState, JobSummary, Model, Nonempty
+from .planning import Transcript
 from .storage import encode, identifier, now
 
 if TYPE_CHECKING:
@@ -20,7 +21,19 @@ FINISHED = {"completed", "needs_review"}
 UNRESOLVED = ("submitting", "unknown")
 
 
+class Traditional(Model):
+    ocr: Literal["rapidocr", "hayai", "cloud_ocr", "vision"] = "rapidocr"
+    direction: Literal["auto", "horizontal", "vertical"] = "auto"
+
+    @property
+    def sends_images(self):
+        return self.ocr in {"cloud_ocr", "vision"}
+
+
 class Options(Model):
+    traditional: Traditional | None = Field(default=None, exclude_if=lambda x: x is None)
+    recognition_target: Digest | None = Field(default=None, exclude_if=lambda x: x is None)
+    local_only: bool = Field(default=False, exclude_if=lambda x: not x)
     vision_model: Nonempty
     until: Literal["recognize", "translate", "review"] = "review"
     volume_index: int = Field(ge=1, le=1000000)
@@ -58,6 +71,7 @@ class Cancellation(Model):
 
 
 class Job(Model):
+    reviewed: Transcript | None = Field(default=None, exclude_if=lambda x: x is None)
     id: Id
     options: Options
     pages: list[Id]
@@ -211,11 +225,18 @@ class Journal:
         with self.project.connect(write=True) as conn:
             self._save(conn, job)
 
-    def start(self, options: Options, pages: list[str]) -> Job:
+    def start(self, options: Options, pages: list[str], *, reviewed: Transcript | None = None) -> Job:
         self.initialize()
         if not pages:
             raise DomainError("PROJECT_EMPTY", "No pages selected", 422)
-        job = Job(id=identifier("job"), options=options, pages=pages, status="running", updated_at=now())
+        job = Job(
+            id=identifier("job"),
+            options=options,
+            pages=pages,
+            status="running",
+            updated_at=now(),
+            reviewed=reviewed,
+        )
         with self.project.connect(write=True) as conn:
             pending = conn.execute(
                 "SELECT job_id FROM attempts WHERE status IN (?,?) LIMIT 1", UNRESOLVED
@@ -305,6 +326,16 @@ class Journal:
                 (page_id, stage, fingerprint),
             ).fetchone()
         return json.loads(row[0]) if row else None
+
+    def save_local_ocr(self, job: Job, fingerprint: str, result: dict):
+        # Local work has no ambiguous billing window and consumes no provider calls.
+        stamp = now()
+        with self.project.connect(write=True) as conn:
+            conn.execute(
+                """INSERT INTO attempts(job_id,page_id,stage,fingerprint,status,result,started,finished)
+                   VALUES (?,?,'recognize',?,'done',?,?,?)""",
+                (job.id, job.page_id, fingerprint, encode(result), stamp, stamp),
+            )
 
     def begin(self, job: Job, stage: str, fingerprint: str) -> int:
         if job.calls >= job.options.max_calls:

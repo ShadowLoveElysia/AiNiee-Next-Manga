@@ -16,7 +16,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
-from . import __version__
+from . import __version__, hayai, local_ocr
 from .assets import FORMATS, MAX_PAGE_PIXELS, MAX_UPLOAD_BYTES, upload_asset, verified_blob
 from .desk import WebExecution, desk_router
 from .errors import DomainError, validation_issues
@@ -133,9 +133,16 @@ def create_app(data_dir: Path, token: str, *, execution: WebExecution | None = N
         return Capabilities(
             stages={
                 **{name: unavailable for name in ("detect", "inpaint")},
+                "traditional": {"status": "ready"},
+                "hayai": {
+                    "status": "ready" if local_ocr.available() and hayai.available() else "unsupported"
+                },
+                "vision_ocr": {"status": "ready" if execution else "disconnected"},
+                "local_ocr": {"status": "ready"} if local_ocr.available() else {"status": "unsupported"},
+                "host_text": {"status": "ready" if execution else "disconnected"},
                 **{
                     name: {"status": "ready"}
-                    if execution
+                    if execution and execution.vision_model
                     else {"status": "disconnected", "reason_key": "capabilities.local_cli_only"}
                     for name in ("ocr", "translate", "render")
                 },

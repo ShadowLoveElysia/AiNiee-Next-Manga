@@ -17,6 +17,7 @@ from .models import (
     EditResult,
     History,
     InstanceBootstrap,
+    LocalCandidate,
     Page,
     Project,
     RevisionRequest,
@@ -207,6 +208,10 @@ class ProjectStore(EventStore):
                     raise DomainError("CONTEXT_STALE", "Earlier page context changed")
             original = page.model_dump()
             asset = ProjectStore._asset(conn, request.asset_id) if action == "candidate" else None
+            if isinstance(request, LocalCandidate):
+                plate = ProjectStore._asset(conn, request.clean_plate)
+                if plate.project_id != project.id or plate.display_size != page.size:
+                    raise DomainError("ASSET_MISMATCH", "Invalid clean plate")
             updated = apply_review(page, request, action, asset)
             return {"page": original}, {"page": updated.model_dump()}
         raise DomainError("EDIT_UNSUPPORTED", "Unsupported edit", 422)

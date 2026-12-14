@@ -32,7 +32,11 @@ def _check(project: ProjectStore, source_root: Path | None = None) -> Bootstrap:
     for page in snapshot.pages:
         if page.project_id != project.project_id or page.source != assets.get(page.source.id):
             raise DomainError("ASSET_MISMATCH", "Page source does not match the asset index", 422)
-        if any(candidate.asset_id not in assets for candidate in page.candidates):
+        if any(
+            candidate.asset_id not in assets
+            or (candidate.clean_plate and candidate.clean_plate not in assets)
+            for candidate in page.candidates
+        ):
             raise DomainError("ASSET_MISSING", "A candidate references a missing asset", 422)
     digests = {value for asset in assets.values() for value in (asset.content_hash, asset.working_hash)}
     for digest in sorted(digests):

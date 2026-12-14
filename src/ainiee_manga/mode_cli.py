@@ -1,18 +1,21 @@
-"""Mode A commands. The local workbench shares the same selection and start checks."""
+"""Translation commands. The local workbench shares the same selection and start checks."""
 
 from pathlib import Path
 
 from .assets import ingest_asset, is_link
 from .errors import DomainError
-from .jobs import Journal, Options, exclusive, summaries
-from .planning import stale_pages
-from .providers import CloudProvider, require_credentials
+from .jobs import Journal, Options, Traditional, exclusive, summaries
+from .planning import VisionPage, bind_observations, digest, stale_pages
+from .providers import CloudProvider, require_credentials, vision_service
 from .rendering import audit_candidate, read_mask
 from .store import ProjectStore
 
 
 def add_commands(project_command):
-    run = project_command("run", "plan a volume or explicitly authorize Mode A")
+    run = project_command("run", "preview or explicitly authorize translation")
+    run.add_argument("--engine", choices=["direct", "traditional"], default="direct")
+    run.add_argument("--ocr", choices=["rapidocr", "hayai", "cloud_ocr", "vision"], default="rapidocr")
+    run.add_argument("--direction", choices=["auto", "horizontal", "vertical"], default="auto")
     resume = project_command("resume", "continue a paused job from its receipts")
     resume.add_argument("job_id")
     resume.add_argument(
@@ -26,6 +29,16 @@ def add_commands(project_command):
                 "send images and text to external services. Providers may retain inputs to train future "
                 "models. Generated images may carry invisible watermarks. Do not use for confidential work."
             ),
+        )
+        cmd.add_argument(
+            "--local-only",
+            action="store_true",
+            help="run local OCR or typeset saved scripts without provider requests",
+        )
+        cmd.add_argument(
+            "--allow-images",
+            action="store_true",
+            help="authorize traditional OCR uploads to the configured vision endpoint",
         )
         cmd.add_argument("--host-root", type=Path, help="trusted AiNiee-Next installation with its own .venv")
         cmd.add_argument("--max-calls", type=int, help="total stage budget; resume may raise this limit")
@@ -67,6 +80,8 @@ def _selection(project, args):
     snapshot = project.bootstrap(project.project_id)
     if getattr(args, "expected_cursor", snapshot.snapshot_cursor) != snapshot.snapshot_cursor:
         raise DomainError("EDIT_CONFLICT", "Review the latest project and job state before submitting")
+    if snapshot.project.read_only and (args.allow_cloud or getattr(args, "local_only", False)):
+        raise DomainError("PROJECT_READ_ONLY", "This project is read-only", 403)
     selected = [page for page in snapshot.pages if not args.page_id or args.page_id == page.id]
     if not selected:
         raise DomainError("PAGE_NOT_FOUND", "No matching page in this project", 404)
@@ -76,6 +91,7 @@ def _selection(project, args):
         for page in selected
         if page.text_presence != "none_confirmed"
         and (args.replan or not page.script or page.language_stale or args.until == "recognize")
+        and (args.replan or args.until == "recognize" or not page.active_page_final)
     ]
     rendering = [
         page
@@ -100,30 +116,73 @@ def start_run(project, journal, args):
         raise DomainError("MASK_PAGE_REQUIRED", "Bind a mask to a single page using --page-id", 422)
     if args.until != "review" and (args.mask or args.strip_height or args.accept_passed or args.redraw):
         raise DomainError("RENDER_OPTIONS_INVALID", "Rendering options require --until review", 422)
-    if not args.allow_cloud:
+    traditional = getattr(args, "traditional", None)
+    local = getattr(args, "local_only", False)
+    if traditional:
+        if args.mask or args.strip_height or args.accept_passed:
+            raise DomainError(
+                "RENDER_OPTIONS_INVALID", "Traditional jobs use local region masks and manual approval", 422
+            )
+        preview.update(engine="traditional", direction=traditional.direction, ocr=traditional.ocr)
+    if local and (args.allow_cloud or not traditional):
+        raise DomainError(
+            "OPTIONS_REQUIRED", "Local-only runs require traditional mode without --allow-cloud", 422
+        )
+    if not args.allow_cloud and not local:
         return {"dry_run": True, **preview}
-    if not args.vision_model or args.max_calls is None:
+    if local and preview["translation_pages"]:
+        raise DomainError("CLOUD_DISABLED", "A missing or outdated script requires consent to send text", 403)
+    reviewed = None
+    if getattr(args, "reviewed", None):
+        page = pages[0]
+        if len(pages) != 1 or page.script or page.text_presence == "none_confirmed":
+            raise DomainError("EDIT_CONFLICT", "Reviewed draft requires an unscripted page")
+        reviewed = bind_observations(page, VisionPage(has_text=True, items=args.reviewed))
+    target = None
+    if traditional and traditional.sends_images:
+        if local or not args.allow_images or not args.allow_cloud or reviewed:
+            raise DomainError("CLOUD_DISABLED", "Authorize image uploads separately", 403)
+        if not args.vision_model:
+            raise DomainError("VISION_MODEL_REQUIRED", "Provide --vision-model", 422)
+        service = getattr(args, "vision_service", None) or vision_service(args.vision_model)
+        service.check()
+        target = digest([service.url, service.model])
+    if traditional and not reviewed and preview["recognition_pages"] and traditional.ocr != "vision":
+        if traditional.ocr == "hayai":
+            from .hayai import available as has_hayai
+
+            if not has_hayai():
+                raise DomainError("HAYAI_MISSING", "Install Hayai ONNX first", 422)
+        from .local_ocr import available
+
+        if not available():
+            raise DomainError("OCR_MISSING", "Install RapidOCR or supply scripts", 422)
+    if (not traditional and not args.vision_model) or (args.max_calls is None and not local):
         raise DomainError(
             "OPTIONS_REQUIRED", "Specify --vision-model and --max-calls to authorize a run", 422
         )
     if preview["translation_pages"] and not args.host_root:
         raise DomainError("HOST_REQUIRED", "Select the trusted AiNiee-Next root for translation", 422)
     options = Options(
-        vision_model=args.vision_model,
+        traditional=traditional,
+        local_only=local,
+        recognition_target=target,
+        vision_model=traditional.ocr if traditional and not target else args.vision_model,
         until=args.until,
         volume_index=args.volume_index,
-        max_calls=args.max_calls,
+        max_calls=1 if local and args.max_calls is None else args.max_calls,
         retries=args.retries,
         accept_passed=args.accept_passed,
         replan=args.replan,
         redraw=args.redraw,
         strip_height=args.strip_height,
     )
-    CloudProvider(options.vision_model, timeout=args.timeout)
-    require_credentials(
-        vision=bool(preview["recognition_pages"] or preview["render_pages"]),
-        edit=bool(preview["render_pages"]),
-    )
+    if not traditional:
+        CloudProvider(options.vision_model, timeout=args.timeout)
+        require_credentials(
+            vision=bool(preview["recognition_pages"] or preview["render_pages"]),
+            edit=bool(preview["render_pages"]),
+        )
     if args.mask:
         if is_link(args.mask) or not args.mask.is_file():
             raise DomainError("MASK_INVALID", "Choose an existing grayscale mask file", 422)
@@ -132,7 +191,7 @@ def start_run(project, journal, args):
         size = pages[0].size
         with read_mask(project, options.mask_id, (size.width, size.height)):
             pass
-    return journal.start(options, [page.id for page in pages])
+    return journal.start(options, [page.id for page in pages], reviewed=reviewed)
 
 
 def _transcript(journal, args):
@@ -166,9 +225,15 @@ def execute(project: ProjectStore, args):
         return _transcript(journal, args)
     if args.command == "audit":
         return audit_candidate(project, args.page_id, args.candidate_id)
-    if args.command == "run" and not args.allow_cloud:
-        return start_run(project, journal, args)
-    if not args.allow_cloud:
+    if args.command == "run":
+        if (args.direction != "auto" or args.ocr != "rapidocr") and args.engine != "traditional":
+            raise DomainError("OPTIONS_REQUIRED", "--direction requires --engine traditional", 422)
+        args.traditional = (
+            Traditional(direction=args.direction, ocr=args.ocr) if args.engine == "traditional" else None
+        )
+        if not args.allow_cloud and not args.local_only:
+            return start_run(project, journal, args)
+    if not args.allow_cloud and not args.local_only:
         raise DomainError("CLOUD_AUTHORIZATION_REQUIRED", "Resume requires --allow-cloud", 422)
     from .pipeline import Pipeline
 
@@ -177,6 +242,19 @@ def execute(project: ProjectStore, args):
             job = start_run(project, journal, args)
         else:
             old = journal.get(args.job_id)
-            CloudProvider(old.options.vision_model, timeout=args.timeout)
+            if old.options.local_only != args.local_only or (args.local_only and args.allow_cloud):
+                raise DomainError(
+                    "CLOUD_AUTHORIZATION_REQUIRED", "Use the same authorization as the original job", 422
+                )
+            if old.options.traditional and old.options.traditional.sends_images:
+                if not args.allow_images:
+                    raise DomainError("CLOUD_DISABLED", "Resume requires --allow-images", 403)
+                service = vision_service(old.options.vision_model)
+                if digest([service.url, service.model]) != old.options.recognition_target:
+                    raise DomainError(
+                        "PROVIDER_ENDPOINT_INVALID", "Cannot resume with a different image provider", 422
+                    )
+            if not old.options.traditional:
+                CloudProvider(old.options.vision_model, timeout=args.timeout)
             job = journal.resume(args.job_id, retry_unknown=args.retry_unknown, max_calls=args.max_calls)
         return Pipeline(project, job, args.host_root, args.timeout).execute()

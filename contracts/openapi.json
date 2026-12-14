@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "AiNiee Manga",
-    "version": "0.4.1"
+    "version": "0.5.0"
   },
   "paths": {
     "/v1/projects/{project_id}/pages:batch": {
@@ -167,6 +167,149 @@
                 "schema": {
                   "type": "string",
                   "format": "binary"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/projects/{project_id}/pages/{page_id}/ocr": {
+      "post": {
+        "summary": "Preview Ocr",
+        "operationId": "preview_ocr_v1_projects__project_id__pages__page_id__ocr_post",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Project Id"
+            }
+          },
+          {
+            "name": "page_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Page Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Transcript"
                 }
               }
             }
@@ -3989,6 +4132,18 @@
       },
       "Candidate": {
         "properties": {
+          "clean_plate": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clean Plate"
+          },
           "id": {
             "type": "string",
             "pattern": "^[a-zA-Z0-9_-]{1,128}$",
@@ -4743,8 +4898,191 @@
         ],
         "title": "JobSummary"
       },
+      "Line": {
+        "properties": {
+          "reading_order": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Reading Order"
+          },
+          "approx_bbox": {
+            "prefixItems": [
+              {
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 0.0
+              }
+            ],
+            "type": "array",
+            "maxItems": 4,
+            "minItems": 4,
+            "title": "Approx Bbox"
+          },
+          "source_text": {
+            "type": "string",
+            "maxLength": 16384,
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Source Text"
+          },
+          "block_type": {
+            "type": "string",
+            "enum": [
+              "dialogue",
+              "narration",
+              "sfx",
+              "other"
+            ],
+            "title": "Block Type",
+            "default": "dialogue"
+          },
+          "speaker": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Speaker",
+            "default": ""
+          },
+          "tone": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Tone",
+            "default": ""
+          },
+          "item_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,128}$",
+            "title": "Item Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "reading_order",
+          "approx_bbox",
+          "source_text",
+          "item_id"
+        ],
+        "title": "Line"
+      },
+      "Observation": {
+        "properties": {
+          "reading_order": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Reading Order"
+          },
+          "approx_bbox": {
+            "prefixItems": [
+              {
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "integer",
+                "maximum": 9007199254740991.0,
+                "minimum": 0.0
+              }
+            ],
+            "type": "array",
+            "maxItems": 4,
+            "minItems": 4,
+            "title": "Approx Bbox"
+          },
+          "source_text": {
+            "type": "string",
+            "maxLength": 16384,
+            "minLength": 1,
+            "pattern": "\\S",
+            "title": "Source Text"
+          },
+          "block_type": {
+            "type": "string",
+            "enum": [
+              "dialogue",
+              "narration",
+              "sfx",
+              "other"
+            ],
+            "title": "Block Type",
+            "default": "dialogue"
+          },
+          "speaker": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Speaker",
+            "default": ""
+          },
+          "tone": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Tone",
+            "default": ""
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "reading_order",
+          "approx_bbox",
+          "source_text"
+        ],
+        "title": "Observation"
+      },
       "Options": {
         "properties": {
+          "traditional": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Traditional"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recognition_target": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recognition Target"
+          },
+          "local_only": {
+            "type": "boolean",
+            "title": "Local Only",
+            "default": false
+          },
           "vision_model": {
             "type": "string",
             "maxLength": 200,
@@ -5050,6 +5388,31 @@
         ],
         "title": "PageScript"
       },
+      "PreviewRequest": {
+        "properties": {
+          "expected_cursor": {
+            "type": "string",
+            "maxLength": 320,
+            "minLength": 1,
+            "title": "Expected Cursor"
+          },
+          "ocr": {
+            "type": "string",
+            "enum": [
+              "rapidocr",
+              "hayai"
+            ],
+            "title": "Ocr",
+            "default": "rapidocr"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "expected_cursor"
+        ],
+        "title": "PreviewRequest"
+      },
       "Project": {
         "properties": {
           "source_language": {
@@ -5325,6 +5688,37 @@
             "minLength": 1,
             "title": "Expected Cursor"
           },
+          "vision_service": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/VisionService"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "allow_images": {
+            "type": "boolean",
+            "title": "Allow Images",
+            "default": false
+          },
+          "reviewed": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Observation"
+                },
+                "type": "array",
+                "maxItems": 1000,
+                "minItems": 1
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewed"
+          },
           "page_id": {
             "anyOf": [
               {
@@ -5362,6 +5756,16 @@
           "allow_cloud": {
             "type": "boolean",
             "title": "Allow Cloud"
+          },
+          "traditional": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Traditional"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false,
@@ -5373,6 +5777,99 @@
           "allow_cloud"
         ],
         "title": "SubmitJob"
+      },
+      "Traditional": {
+        "properties": {
+          "ocr": {
+            "type": "string",
+            "enum": [
+              "rapidocr",
+              "hayai",
+              "cloud_ocr",
+              "vision"
+            ],
+            "title": "Ocr",
+            "default": "rapidocr"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "horizontal",
+              "vertical"
+            ],
+            "title": "Direction",
+            "default": "auto"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "Traditional"
+      },
+      "Transcript": {
+        "properties": {
+          "page_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,128}$",
+            "title": "Page Id"
+          },
+          "source_sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Source Sha256"
+          },
+          "page_summary": {
+            "type": "string",
+            "maxLength": 16384,
+            "title": "Page Summary",
+            "default": ""
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Line"
+            },
+            "type": "array",
+            "maxItems": 1000,
+            "title": "Items"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "page_id",
+          "source_sha256",
+          "items"
+        ],
+        "title": "Transcript"
+      },
+      "VisionService": {
+        "properties": {
+          "url": {
+            "type": "string",
+            "maxLength": 1100,
+            "title": "Url"
+          },
+          "model": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Model"
+          },
+          "key": {
+            "type": "string",
+            "format": "password",
+            "title": "Key",
+            "writeOnly": true
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "url",
+          "model",
+          "key"
+        ],
+        "title": "VisionService"
       }
     },
     "securitySchemes": {

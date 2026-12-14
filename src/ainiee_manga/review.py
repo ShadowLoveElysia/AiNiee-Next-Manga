@@ -9,6 +9,7 @@ from .models import (
     Asset,
     Candidate,
     ConfirmTextPresence,
+    LocalCandidate,
     Page,
     PageScript,
     SetScript,
@@ -55,6 +56,8 @@ def invalidate_render(page: Page) -> dict:
         "presentation": "source",
         "display_mode": "source",
         "render_stale": bool(page.candidates),
+        "active_clean_plate": None,
+        "traditional_render": None,
     }
 
 
@@ -95,15 +98,18 @@ def _add_candidate(page: Page, request: AddCandidate, asset: Asset | None) -> Pa
         raise DomainError("CANDIDATE_SIZE_MISMATCH", "Candidate size differs from the oriented page", 422)
     if page.script is None:
         raise DomainError("SCRIPT_NOT_FOUND", "Unknown script revision")
+    plate = request.clean_plate if isinstance(request, LocalCandidate) else None
     for item in page.candidates:
-        if (item.asset_id, item.script_revision, item.script_hash) == (
+        if (item.asset_id, item.script_revision, item.script_hash, item.clean_plate) == (
             asset.id,
             request.script_revision,
             request.script_hash,
+            plate,
         ):
             return page
     candidate = Candidate(
         id=identifier("candidate"),
+        clean_plate=plate,
         asset_id=asset.id,
         script_revision=request.script_revision,
         script_hash=request.script_hash,
@@ -130,7 +136,9 @@ def _accept(page: Page, request: AcceptCandidate) -> Page:
             "candidates": updated,
             "active_page_final": candidate.id,
             "presentation": "page_final",
-            "display_mode": "agent_translate",
+            "display_mode": "traditional" if candidate.clean_plate else "agent_translate",
+            "active_clean_plate": candidate.clean_plate,
+            "traditional_render": candidate.asset_id if candidate.clean_plate else None,
             "render_stale": False,
         }
     )

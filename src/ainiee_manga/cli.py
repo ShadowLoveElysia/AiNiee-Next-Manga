@@ -102,8 +102,8 @@ def _serve(args):
 
     execution = None
     if args.web_host_root or args.vision_model:
-        if not args.web_host_root or not args.vision_model:
-            raise DomainError("OPTIONS_REQUIRED", "Specify both --web-host-root and --vision-model", 422)
+        if not args.web_host_root:
+            raise DomainError("OPTIONS_REQUIRED", "Specify --web-host-root for the vision model", 422)
         execution = WebExecution(host_root=args.web_host_root.resolve(), vision_model=args.vision_model)
     uvicorn.run(
         create_app(args.data_dir, token, execution=execution),

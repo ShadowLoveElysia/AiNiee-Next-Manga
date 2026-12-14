@@ -119,6 +119,7 @@ class PageScript(Model):
 
 
 class Candidate(Model):
+    clean_plate: Id | None = Field(default=None, exclude_if=lambda x: x is None)
     id: Id
     asset_id: Id
     script_revision: Revision = Field(ge=1)
@@ -235,6 +236,10 @@ class AddCandidate(RevisionRequest):
     asset_id: Id
     script_revision: Revision = Field(ge=1)
     script_hash: Digest
+
+
+class LocalCandidate(AddCandidate):
+    clean_plate: Id
 
 
 class AcceptCandidate(RevisionRequest):

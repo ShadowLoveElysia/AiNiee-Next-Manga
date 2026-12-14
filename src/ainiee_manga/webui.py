@@ -27,7 +27,7 @@ def serve_webui(root: Path, data: Path, port: int, model: str | None):
         raise DomainError("PORT_INVALID", "Choose a port from 1 to 65535", 422)
 
     token = secrets.token_urlsafe(48)
-    execution = WebExecution(host_root=root, vision_model=model) if model else None
+    execution = WebExecution(host_root=root, vision_model=model)
     app = create_app(data, token, execution=execution)
     server = uvicorn.Server(
         uvicorn.Config(

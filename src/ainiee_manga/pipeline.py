@@ -18,7 +18,7 @@ from .planning import (
     context_stale,
     digest,
 )
-from .providers import VISION_VERSION, CloudProvider, require_credentials
+from .providers import VISION_VERSION, CloudProvider, VisionService, require_credentials, vision_service
 from .rendering import render_page
 from .store import ProjectStore
 
@@ -38,22 +38,47 @@ _REVIEW_ERRORS = {
     "HOST_SOURCE_CHANGED",
     "PROVIDER_INPUT_INVALID",
     "CANDIDATE_SIZE_MISMATCH",
+    "TEXT_OVERFLOW",
+    "FONT_MISSING",
+    "BACKGROUND_COMPLEX",
+    "OCR_LIMIT",
+    "OCR_FAILED",
 }
 
 
 class Pipeline:
-    def __init__(self, project: ProjectStore, job: Job, host_root: Path | None, timeout: float):
+    def __init__(
+        self,
+        project: ProjectStore,
+        job: Job,
+        host_root: Path | None,
+        timeout: float,
+        *,
+        service: VisionService | None = None,
+    ):
         self.project = project
         self.journal = Journal(project)
         self.job = job
         self.metadata = project.metadata()
-        self.provider = CloudProvider(job.options.vision_model, timeout=timeout)
+        self.provider = None
+        mode = job.options.traditional
+        if not mode:
+            self.provider = CloudProvider(job.options.vision_model, timeout=timeout)
+        elif mode.sends_images:
+            if job.options.local_only:
+                raise DomainError("CLOUD_DISABLED", "Cannot upload local-only pages", 403)
+            service = service or vision_service(job.options.vision_model)
+            if digest([service.url, service.model]) != job.options.recognition_target:
+                raise DomainError("PROVIDER_ENDPOINT_INVALID", "Recognition target mismatch", 422)
+            self.provider = CloudProvider(service.model, timeout=timeout, service=service)
         self.host_root = host_root
         self.timeout = timeout
         self.host = None
         self.rules = None
 
     def _prepare_host(self):
+        if self.job.options.local_only:
+            raise DomainError("CLOUD_DISABLED", "This job cannot send text to the host", 403)
         if self.host is None:
             if not self.host_root:
                 raise DomainError(
@@ -70,7 +95,10 @@ class Pipeline:
         cached = self.journal.cached(self.job.page_id, stage, fingerprint)
         if cached is not None:
             return cached
-        require_credentials(vision=stage in {"recognize", "proofread"}, edit=stage == "render")
+        if self.job.options.local_only:
+            raise DomainError("CLOUD_DISABLED", "Local-only job", 403)
+        if not self.job.options.traditional:
+            require_credentials(vision=stage in {"recognize", "proofread"}, edit=stage == "render")
         for retry in range(self.job.options.retries + 1):
             seq = self.journal.begin(self.job, stage, fingerprint)
             try:
@@ -93,10 +121,12 @@ class Pipeline:
         raise DomainError("RETRIES_EXHAUSTED", "No attempts left")
 
     def _recognize(self, page: Page) -> tuple[str, Transcript]:
+        if self.job.options.traditional and self.job.options.traditional.ocr != "vision":
+            return self._local_transcript(page)
         model = self.job.options.vision_model
         key = digest(
             [
-                VISION_VERSION,
+                self.job.options.recognition_target or VISION_VERSION,
                 model,
                 page.id,
                 page.source.content_hash,
@@ -113,6 +143,48 @@ class Pipeline:
 
         result = self.call("recognize", key, recognize)
         return key, Transcript.model_validate(result)
+
+    def _read_crop(self, image):
+        from hashlib import sha256
+
+        from .rendering import _png
+
+        raw = _png(image)
+        fingerprint = digest(
+            [
+                "crop-v1",
+                self.job.options.recognition_target,
+                sha256(raw).hexdigest(),
+                self.job.id if self.job.options.replan else None,
+            ]
+        )
+        data = self.call("ocr_crop", fingerprint, lambda: {"text": self.provider.transcribe_crop(raw)})
+        return data["text"]
+
+    def _local_transcript(self, page: Page) -> tuple[str, Transcript]:
+        from . import hayai, local_ocr
+        from .rendering import working
+
+        if self.job.reviewed:
+            transcript = self.job.reviewed
+            if transcript.page_id != page.id or transcript.source_sha256 != page.source.content_hash:
+                raise DomainError("EDIT_CONFLICT", "Reviewed text no longer belongs to this page")
+        else:
+            self.job.stage = "recognize"
+            self.journal.save(self.job)
+            with working(self.project, page.source) as image:
+                observed = local_ocr.recognize(
+                    image,
+                    self.metadata.source_language,
+                    lambda: self.journal.checkpoint(self.job),
+                    read_crop={"hayai": hayai.read_crop, "cloud_ocr": self._read_crop}.get(
+                        self.job.options.traditional.ocr
+                    ),
+                )
+            transcript = bind_observations(page, observed)
+        key = digest(["local-ocr-v1", transcript.model_dump()])
+        self.journal.save_local_ocr(self.job, key, transcript.model_dump())
+        return key, transcript
 
     def _translate(self, page: Page, transcript: Transcript, previous: list[PageScript]) -> Page:
         key = digest(
@@ -161,14 +233,20 @@ class Pipeline:
         if page.active_page_final and not opts.redraw and not opts.replan:
             return {"state": "accepted", "candidate_id": page.active_page_final}
         if not page.script or page.language_stale or opts.replan:
-            self._prepare_host()
+            if not opts.traditional:
+                self._prepare_host()
             key, transcript = self._recognize(page)
             result.update(transcript=key, items=len(transcript.items))
             if not transcript.items:
                 return {"state": "needs_review", "issues": ["confirm_no_text"]}
+            self._prepare_host()
             page = self._translate(page, transcript, previous)
         if opts.until == "translate":
             return {"state": "scripted", "script_hash": page.script_hash}
+        if opts.traditional:
+            from .traditional import render_traditional
+
+            return render_traditional(self, page)
         return render_page(self, page)
 
     def execute(self) -> dict:

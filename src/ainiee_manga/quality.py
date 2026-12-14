@@ -188,12 +188,18 @@ def _text_issues(item: ScriptItem, seen: str) -> list[str]:
     return issues
 
 
-def _check_text(script: PageScript, observed: VisionPage | None, item_issues: dict, issues: list[str]):
+def _check_text(
+    script: PageScript,
+    observed: VisionPage | None,
+    item_issues: dict,
+    issues: list[str],
+    printed: dict[str, Box] | None,
+):
     if observed is None:
         issues.append("ocr_unavailable")
         return 0, 0
     matches, errors = _align(
-        [item.approx_bbox for item in script.items],
+        [printed[item.item_id] if printed is not None else item.approx_bbox for item in script.items],
         [item.approx_bbox for item in observed.items],
     )
     for index, error in errors.items():
@@ -213,6 +219,8 @@ def assess(
     script: PageScript,
     observed: VisionPage | None,
     mask: Image.Image | None = None,
+    *,
+    printed: dict[str, Box] | None = None,
 ) -> QAReport:
     """Check the final composed image and an independent transcription of that exact image."""
     _validate_images(original, candidate, mask)
@@ -251,7 +259,8 @@ def assess(
         except DomainError:
             issues.append("invalid_text_location")
             observed = None
-    matched, unexpected = _check_text(script, observed, per_item, issues)
+    # The shorter translation can occupy a fraction of the original box. Pixel checks still use the source.
+    matched, unexpected = _check_text(script, observed, per_item, issues, printed)
     per_item = {key: values for key, values in per_item.items() if values}
     issues.extend(dict.fromkeys(code for values in per_item.values() for code in values))
     return QAReport(
