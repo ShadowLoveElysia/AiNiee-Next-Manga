@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
+from contextlib import contextmanager
+import json
 import os
 import re
 import stat
@@ -98,7 +101,7 @@ def _members(archive: ZipFile) -> Iterator[tuple[str, int, ZipInfo]]:
         yield name, item.file_size, item
 
 
-def _ordered[T](entries: Iterable[tuple[str, int, T]]) -> list[T]:
+def _ordered[T](entries: Iterable[tuple[str, int, T]], names: list[str] | None = None) -> list[T]:
     pages: dict[str, T] = {}
     total = 0
     for index, (name, size, ref) in enumerate(entries, start=1):
@@ -124,34 +127,60 @@ def _ordered[T](entries: Iterable[tuple[str, int, T]]) -> list[T]:
         pages[key] = ref
     if not pages:
         raise DomainError("VOLUME_EMPTY", "No supported pages found", 422)
-    return [pages[name] for name in sorted(pages, key=_natural_key)]
+    ordered = sorted(pages, key=_natural_key)
+    if names is not None:
+        names.extend(ordered)
+    return [pages[name] for name in ordered]
 
 
-def _read_archive(project: ProjectStore, source: Path) -> list[str]:
-    if source.stat().st_size > MAX_VOLUME_BYTES:
-        raise DomainError("VOLUME_TOO_LARGE", "Archive exceeds the byte limit", 413)
-    try:
-        with _ArchiveInput(io.FileIO(source, "r")) as reader, ZipFile(reader) as archive:
-            return _collect(project, _ordered(_members(archive)), archive.open)
-    except (BadZipFile, EOFError, NotImplementedError, UnicodeError, zlib.error) as exc:
-        raise DomainError("ARCHIVE_INVALID", "Cannot read the ZIP or CBZ archive", 422) from exc
+@contextmanager
+def _inputs(source, names):
+    if is_link(source):
+        raise DomainError("INPUT_UNSAFE", "Source must not be a link or junction", 422)
+    if source.is_file() and source.suffix.lower() in {".cbz", ".zip"}:
+        if source.stat().st_size > MAX_VOLUME_BYTES:
+            raise DomainError("VOLUME_TOO_LARGE", "Archive exceeds the byte limit", 413)
+        try:
+            with _ArchiveInput(io.FileIO(source, "r")) as reader, ZipFile(reader) as archive:
+                yield _ordered(_members(archive), names), archive.open
+        except (BadZipFile, EOFError, NotImplementedError, UnicodeError, zlib.error) as exc:
+            raise DomainError("ARCHIVE_INVALID", "Cannot read the ZIP or CBZ archive", 422) from exc
+    else:
+        if source.is_dir():
+            paths = _ordered(_directory(source), names)
+        elif source.is_file() and source.suffix.lower() in IMAGE_SUFFIXES:
+            paths = [source]
+            names.append(source.name)
+        else:
+            raise DomainError("INPUT_UNSUPPORTED", "Expected an image, folder, ZIP or CBZ", 415)
+        yield paths, lambda path: path.open("rb")
+
+
+def matches_volume(project: ProjectStore, source: Path) -> bool:
+    from .delivery import _source_names
+
+    pages = project.bootstrap(project.project_id).pages
+    saved = _source_names(project)
+    names = []
+    with _inputs(source, names) as (entries, opener):
+        if names != [saved.get(p.id) for p in pages]:
+            return False
+        for page, entry in zip(pages, entries, strict=True):
+            with opener(entry) as handle:
+                if hashlib.file_digest(handle, "sha256").hexdigest() != page.source.content_hash:
+                    return False
+    return True
 
 
 def import_volume(project: ProjectStore, source: Path) -> EditResult:
     """Stage assets, then publish every page in one revision and undo step."""
     if project.metadata().revision != 0:
         raise DomainError("PROJECT_NOT_EMPTY", "A volume import requires a new project")
-    if is_link(source):
-        raise DomainError("INPUT_UNSAFE", "Source must not be a link or junction", 422)
-    if source.is_file() and source.suffix.lower() in {".cbz", ".zip"}:
-        asset_ids = _read_archive(project, source)
-    else:
-        if source.is_dir():
-            paths = _ordered(_directory(source))
-        elif source.is_file() and source.suffix.lower() in IMAGE_SUFFIXES:
-            paths = [source]
-        else:
-            raise DomainError("INPUT_UNSUPPORTED", "Expected an image, folder, ZIP or CBZ", 415)
-        asset_ids = _collect(project, paths, lambda path: path.open("rb"))
+    names = []
+    with _inputs(source, names) as (entries, opener):
+        asset_ids = _collect(project, entries, opener)
     request = ImportPages(asset_ids=asset_ids, expected_revision=0, client_edit_id="volume_import")
-    return project.edit(project.project_id, request, "import_many")
+    result = project.edit(project.project_id, request, "import_many")
+    with (project.root / "source-names.json").open("x", encoding="utf-8") as output:
+        json.dump(dict(zip(project.metadata().page_order, names, strict=True)), output, ensure_ascii=False)
+    return result

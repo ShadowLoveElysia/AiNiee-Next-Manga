@@ -57,7 +57,7 @@ def _environment() -> dict[str, str]:
 
 def host_python(root: Path) -> Path:
     # The managed worker already runs under the host interpreter, including portable desktop installs.
-    if os.environ.get("AINIEE_MANGA_MANAGED_ROOT") == str(root.resolve()) and root.resolve() == Path.cwd():
+    if os.environ.get("AINIEE_MANGA_MANAGED_ROOT") == str(root.resolve()):
         return Path(sys.executable)
     python = root / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     if not python.is_file():

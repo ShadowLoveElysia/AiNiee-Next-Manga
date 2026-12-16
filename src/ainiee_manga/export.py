@@ -37,10 +37,12 @@ def _output_path(root: Path, destination: Path) -> Path:
     return target
 
 
-def _pages(project: ProjectStore, snapshot: Bootstrap) -> Iterator[tuple[str, Path]]:
+def _pages(
+    project: ProjectStore, snapshot: Bootstrap, *, selected: dict[str, str] | None = None
+) -> Iterator[tuple[str, Path]]:
     width = max(4, len(str(len(snapshot.pages))))
     for index, page in enumerate(snapshot.pages, start=1):
-        asset = project.asset(export_asset_id(page))
+        asset = project.asset(export_asset_id(page) if selected is None else selected[page.id])
         if asset.project_id != project.project_id or asset.display_size != page.size:
             raise DomainError("ASSET_MISMATCH", "Export asset does not match the page", 422)
         yield f"{index:0{width}d}.png", verified_blob(project.root, asset.working_hash)

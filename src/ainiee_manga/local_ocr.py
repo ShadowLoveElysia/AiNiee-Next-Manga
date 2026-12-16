@@ -167,6 +167,7 @@ def _regions(
     checkpoint: Callable[[], None] | None = None,
     *,
     regions_only: bool,
+    detect_blocks: bool = False,
 ):
     if not available():
         raise DomainError("OCR_MISSING", "Install RapidOCR for automatic recognition", 422)
@@ -183,6 +184,19 @@ def _regions(
                 rgb.thumbnail((2400, 2048))
             sx, sy = tile.width / rgb.width, tile.height / rgb.height
             rows = _detect(np.asarray(rgb)[:, :, ::-1].copy(), regions_only)
+            if detect_blocks and regions_only:
+                from .vision_models import text_regions
+
+                blocks, _ = text_regions(rgb)
+                if blocks:
+                    # Keep separated lines when a single detector block spans neighbouring balloons.
+                    centers = [np.mean(poly, axis=0) for poly in rows]
+                    extra = [
+                        [(x, y), (r, y), (r, b), (x, b)]
+                        for x, y, r, b in blocks
+                        if not any(x - 4 <= cx < r + 4 and y - 4 <= cy < b + 4 for cx, cy in centers)
+                    ]
+                    rows = [*rows, *extra]
         for row in rows:
             if not regions_only:
                 polygon, raw, confidence = row
@@ -215,9 +229,12 @@ def recognize(
     *,
     read_crop: Callable[[Image.Image], str] | None = None,
     for_layout: bool = True,
+    detect_blocks: bool = False,
 ) -> VisionPage:
     items = []
-    for box, text in _regions(image, language, checkpoint, regions_only=read_crop is not None):
+    for box, text in _regions(
+        image, language, checkpoint, regions_only=read_crop is not None, detect_blocks=detect_blocks
+    ):
         if for_layout:
             box = _adjacent_punctuation(image, box)
         if read_crop is not None:
@@ -225,7 +242,12 @@ def recognize(
                 checkpoint()
             if box == (0, 0, image.width, image.height):
                 raise DomainError("OCR_LIMIT", "Full-page detection cannot be sent as a crop", 422)
-            with image.crop(box) as cropped:
+            crop_box = box
+            if detect_blocks:
+                # Only local recognition gets context pixels. Cloud crops retain the exact authorized box.
+                x, y, r, b = box
+                crop_box = max(0, x - 6), max(0, y - 6), min(image.width, r + 6), min(image.height, b + 6)
+            with image.crop(crop_box) as cropped:
                 text = read_crop(cropped).strip()
         if not text:
             continue

@@ -131,7 +131,7 @@ def checked_translation(
     items = []
     for line in transcript.items:
         translated = translations[line.item_id]
-        if translated.model_dump(exclude={"target_text", "locked"}) != line.model_dump():
+        if translated.model_dump(exclude={"target_text", "locked", "layout"}) != line.model_dump():
             raise DomainError("HOST_SOURCE_CHANGED", "Translation modified the source or geometry", 422)
         protected = locked.get(line.item_id)
         if protected and protected.source_text != line.source_text:
@@ -141,6 +141,7 @@ def checked_translation(
                 update={
                     "target_text": protected.target_text if protected else translated.target_text,
                     "locked": bool(protected),
+                    "layout": protected.layout if protected else None,
                 }
             )
         )

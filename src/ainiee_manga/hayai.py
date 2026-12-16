@@ -37,7 +37,7 @@ def available():
 
 
 @lru_cache(maxsize=1)
-def _reader():
+def _reader(cpu=False):
     if not available():
         raise DomainError("HAYAI_MISSING", "Configure a local Hayai ONNX model", 422)
     entry = _SITE / "hayai_onnx.py"
@@ -56,14 +56,25 @@ def _reader():
         from hayai_ocr.onnx import HayaiONNXPipeline
 
         cls = HayaiONNXPipeline
-    return cls(model_dir=str(_MODEL), precision="int8", providers=["CPUExecutionProvider"])
+    from .vision_models import providers
+
+    return cls(
+        model_dir=str(_MODEL), precision="int8", providers=["CPUExecutionProvider"] if cpu else providers()
+    )
 
 
 def read_crop(image: Image.Image) -> str:
     with _LOCK:
         try:
             with image.convert("RGB") as region:
-                text = _reader().ocr(region)
+                from .vision_models import providers
+
+                try:
+                    text = _reader().ocr(region)
+                except Exception:
+                    if len(providers()) == 1:
+                        raise
+                    text = _reader(True).ocr(region)
             if isinstance(text, str):
                 return text
         except DomainError:

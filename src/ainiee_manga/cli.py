@@ -68,6 +68,19 @@ def _parser() -> argparse.ArgumentParser:
     project_command("export", "export reviewed PNGs to a new directory or .cbz").add_argument(
         "destination", type=Path
     )
+    blend = project_command(
+        "blend", "blend two current candidates through a local mask", page=True, edit=True
+    )
+    blend.add_argument("base")
+    blend.add_argument("overlay")
+    blend.add_argument("mask", type=Path)
+    layout = project_command("layout", "read or preview scoped layout suggestions", page=True)
+    layout.add_argument("--item", action="append", required=True)
+    layout.add_argument("--proposal", type=Path)
+    layout.add_argument("--apply", action="store_true", help="explicitly commit the selected proposal")
+    delivery = project_command("deliver", "export a reading copy and quality reports without approving pages")
+    delivery.add_argument("job_id")
+    delivery.add_argument("destination", type=Path)
     script = project_command("set-script", "apply a PageScript JSON document", edit=True)
     script.add_argument("file", type=Path)
     script.add_argument("--unlock", action="append", default=[], metavar="ITEM_ID")
@@ -227,6 +240,28 @@ def _run(args):
         if args.destination.suffix.lower() != ".amproj":
             raise DomainError("PROJECT_PATH_INVALID", "Snapshot destination must end in .amproj")
         return _status(snapshot_project(project, args.destination))
+    if args.command == "blend":
+        from .rendering import blend_candidates
+
+        return blend_candidates(
+            project, args.page_id, args.base, args.overlay, args.mask, args.revision, args.edit_id
+        )
+    if args.command == "layout":
+        from .suggestions import context, apply
+
+        if args.proposal:
+            if not args.proposal.is_file() or args.proposal.stat().st_size > 1024 * 1024:
+                raise DomainError("SCRIPT_FILE_INVALID", "Expected a proposal up to 1 MiB")
+            return apply(
+                project, args.page_id, args.proposal.read_bytes(), allowed=args.item, commit=args.apply
+            )
+        if args.apply:
+            raise DomainError("OPTIONS_REQUIRED", "Specify a proposal")
+        return context(project, args.page_id, args.item)
+    if args.command == "deliver":
+        from .delivery import deliver
+
+        return deliver(project, args.job_id, args.destination)
     if args.command == "export":
         from .export import export_volume
 

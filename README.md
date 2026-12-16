@@ -1,6 +1,6 @@
 # AiNiee-Next-Manga
 
-独立 Python 包 `ainiee-manga` 管理可搬迁的漫画工程。0.5 同时支持一键直出和传统翻译。两种方式共享原图、台词、审校历史、候选图与 PNG、CBZ 整卷导出。
+独立 Python 包 `ainiee-manga` 管理可搬迁的漫画工程。0.6 同时支持一键直出和传统翻译。两种方式共享原图、台词、审校历史、候选图与 PNG、CBZ 整卷导出。
 
 ## 从主程序按需下载
 
@@ -45,6 +45,26 @@ $first = $volume.pages[0]
 - 输入目录与目标工程应分开。导入、快照、导出均要求目标不存在。ZIP 仅接受未加密的 Stored 和 Deflate，不按压缩包文件名向磁盘解包。拒绝越界路径、链接和重复页路径。
 - 单张上限 64 MiB 和 8000 万像素，整卷最多 2000 页、10000 个目录项、40 亿像素。批量导入的总输入与展开大小各限 2 GiB。ZIP 中央目录读取上限 16 MiB。
 - 规范化工作图为 EXIF 方向校正后的 RGBA PNG。脚本与切片使用该图的像素坐标。切片优先避开脚本中的文字框，再寻找低纹理行。未提供脚本时无法判断未标记文字的位置。重叠带为上下文，每个文字条目只属于一个切片。文字区域超过窗口上限时会提示增大窗口。
+
+## 0.6 整卷交付和独立版式
+
+用 `ainiee-manga blend PROJECT PAGE_ID BASE_ID OVERLAY_ID MASK.png --revision N` 合成同一版台词的两张有效候选。黑色保留底图，白色使用覆盖图，灰度控制混合。适合把重绘的特效字合入本地排字页。合成只在本机进行，生成新候选并保留既有采纳记录。
+
+主程序的 `manga run` 与 `manga batch` 负责无人值守运行。独立命令 `ainiee-manga deliver PROJECT JOB_ID OUTPUT_DIR` 可以将完成渲染的整卷任务交付为 CBZ、JSON 和 HTML。交付优先保留当前人工定稿，问题译图保留并标记原文件名，没有可用译图时使用原图。不会改变人工采纳记录。普通 `export` 仍只接受已采纳页与确认无字页。
+
+`ScriptItem.layout` 可分别覆盖排字区域、方向、字号上限与间距。旧工程首次使用独立排版前请先备份。旧版扩展不能回写含新版式的工程。
+
+`ainiee-manga layout PROJECT PAGE_ID --item ITEM_ID` 仅返回指定台词的几何、字符数与样式。可多次指定 `--item`。用 `--proposal FILE` 预览符合 [建议契约](contracts/layout-proposal.schema.json) 的改动，增加 `--apply` 后提交一次可撤销的修改。拒绝旧修订、已采纳页、锁定条目、坐标扩张和未授权条目。独立 Agent 接入时由宿主提供允许修改的范围。
+
+排版设计调研参考了 [Koharu](https://github.com/koharu-rs/koharu) 的文字、气泡与修补分层，[Manga Translator UI](https://github.com/hgmzhn/manga-translator-ui/blob/main/doc/SETTINGS.md) 的排版参数分组，[BallonsTranslator](https://github.com/dmMaze/BallonsTranslator/blob/dev/README_EN.md) 的气泡区域排版与样式编辑，以及 [Saber Translator](https://github.com/MashiroSaber03/Saber-Translator) 的单气泡调整与批量样式应用。以上为交互和流程参考。
+
+- [Comic Text Detector](https://github.com/dmMaze/comic-text-detector) 与 [CTD ONNX 权重](https://huggingface.co/mayocream/comic-text-detector-onnx) 用于补充本地文字定位和约束修补蒙版。
+- [Speech Bubble YOLOv8m-seg](https://huggingface.co/kitsumed/yolov8m_seg-speech-bubble) 提供气泡轮廓。排版前会向内收缩并检查底图，防止文字贴边。
+- [Hayai OCR](https://pypi.org/project/hayai-ocr/) 与 [Supernova INT8](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova-onnx) 用于裁图识别。
+- [LaMa](https://github.com/advimman/lama) 与 [ONNX 转换版](https://huggingface.co/Carve/LaMa-ONNX) 用于难以延续的复杂背景。纯色和可连续复制的网点优先使用本地填充。
+- [ONNX Runtime CUDA](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html) 是可选加速后端。
+
+宿主只发布组件清单。权重及其上游代码各有许可，清单中的标签来自具体模型仓库。自行再分发前需核查权重、代码和运行库的许可与署名要求。
 
 ## 传统翻译（Mode B）
 

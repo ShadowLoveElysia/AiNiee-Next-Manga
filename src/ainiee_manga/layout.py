@@ -1,0 +1,127 @@
+"""Compute conservative inscribed areas independently of the ink-removal mask."""
+
+from .errors import DomainError
+from .typesetting import lettering
+from .vision_models import balloons
+from .strips import plan_strips, iter_strips
+
+
+def _contains(rect, x, y):
+    return rect[0] <= x < rect[2] and rect[1] <= y < rect[3]
+
+
+def _inscribed(mask, anchor, corners, paper):
+    import cv2
+    import numpy as np
+
+    h, w = mask.shape
+    x, y = anchor
+    if not (0 <= x < w and 0 <= y < h and mask[y, x]):
+        return None
+    radius = max(3, min(18, min(w, h) // 16))
+    # Keep the balloon tail, panel rules, outlines and illustrated edges out of usable space.
+    safe = cv2.erode(
+        mask,
+        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2),
+        borderType=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    gray = np.array(paper.convert("L"))
+    background = int(np.median(gray[safe > 0])) if safe.any() else 0
+    if background < 160:
+        return None
+    # Average halftone dots at the scale of a glyph stroke. Still reject dark line art.
+    gray = cv2.GaussianBlur(gray, (5, 5), 0)
+    safe[gray < min(160, background - 48)] = 0
+    if not safe[y, x]:
+        return None
+    row = safe[:, x]
+    before, after = np.flatnonzero(~row[:y].astype(bool)), np.flatnonzero(~row[y:].astype(bool))
+    top, bottom = (int(before[-1]) + 1 if len(before) else 0), (int(after[0]) + y if len(after) else h)
+    best = None
+    for fraction in (1, 0.92, 0.84, 0.76, 0.68, 0.60, 0.52):
+        margin = round((bottom - top) * (1 - fraction) / 2)
+        t, b = top + margin, bottom - margin
+        if b - t < 10 or not t <= y < b:
+            continue
+        valid = safe[t:b].all(axis=0)
+        a, z = np.flatnonzero(~valid[:x]), np.flatnonzero(~valid[x:])
+        left, right = (int(a[-1]) + 1 if len(a) else 0), (int(z[0]) + x if len(z) else w)
+        if right - left < 10:
+            continue
+        box = (left, t, right, b)
+        if not best or (right - left) * (b - t) > best[0]:
+            best = ((right - left) * (b - t), box)
+    if not best:
+        return None
+    return tuple(v + corners[i % 2] for i, v in enumerate(best[1]))
+
+
+def plan_areas(clean, original, items, checkpoint):
+    from .vision_models import _model
+
+    if not _model("bubble-seg"):
+        return {}
+    areas = {}
+    centers = {
+        it.item_id: (
+            (it.approx_bbox[0] + it.approx_bbox[2]) // 2,
+            (it.approx_bbox[1] + it.approx_bbox[3]) // 2,
+        )
+        for it in items
+    }
+    strips = plan_strips(original, max_height=2048, overlap=128)
+    for part, tile in zip(strips, iter_strips(original, strips), strict=True):
+        checkpoint()
+        with tile:
+            regions = balloons(tile)
+        for (x, y, r, b), mask in regions:
+            outer = (x, y + part.top, r, b + part.top)
+            selected = [(key, cx, cy) for key, (cx, cy) in centers.items() if _contains(outer, cx, cy)]
+            if len(selected) != 1:
+                continue
+            key, cx, cy = selected[0]
+            if key in areas or not part.keep_top <= cy < part.keep_bottom:
+                continue
+            with clean.crop(outer) as paper:
+                inside = _inscribed(mask, (cx - x, cy - outer[1]), outer, paper)
+            if inside:
+                areas[key] = (outer, inside)
+    return areas
+
+
+def fit(item, region, direction, preferred, size):
+    x, y, r, b = item.approx_bbox
+    original = (x, y, r, b)
+    balloon = None
+    if region:
+        balloon, safe = region
+        if (safe[2] - safe[0]) * (safe[3] - safe[1]) >= 0.85 * (r - x) * (b - y):
+            x, y, r, b = safe
+    if region and item.block_type == "dialogue":
+        # A source block spanning several columns overestimates the original glyph size.
+        typical = max(14, round(size[0] / 39))
+        preferred = max(round(0.85 * typical), min(preferred or typical, round(1.12 * typical)))
+    style = item.layout
+    if style:
+        if style.bounds:
+            x, y, r, b = style.bounds
+        preferred = style.font_size or preferred
+        direction = style.direction if style.direction != "auto" else direction
+    if not (0 <= x < r <= size[0] and 0 <= y < b <= size[1]):
+        raise DomainError("TEXT_OVERFLOW", "Layout is outside the page")
+    alpha = lettering(
+        item.target_text, (r - x, b - y), direction, preferred, spacing=style.spacing if style else 0
+    )
+    return (
+        (x, y, r, b),
+        alpha,
+        {
+            "detected": original,
+            "balloon": balloon,
+            "safe": region[1] if region else original,
+            "bounds": (x, y, r, b),
+            "size": alpha.info["font_size"],
+            "direction": alpha.info["direction"],
+        },
+    )

@@ -31,6 +31,9 @@ class Traditional(Model):
 
 
 class Options(Model):
+    local_model: Literal["hymt-q4", "hymt-q6", "index-q4", "index-q6"] | None = Field(
+        default=None, exclude_if=lambda x: x is None
+    )
     traditional: Traditional | None = Field(default=None, exclude_if=lambda x: x is None)
     recognition_target: Digest | None = Field(default=None, exclude_if=lambda x: x is None)
     local_only: bool = Field(default=False, exclude_if=lambda x: not x)

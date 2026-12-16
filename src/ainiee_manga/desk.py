@@ -157,6 +157,7 @@ def desk_router(store: Store, execution: WebExecution | None):
                 observed = local_ocr.recognize(
                     image,
                     snapshot.project.source_language,
+                    detect_blocks=body.ocr == "hayai",
                     read_crop=read_crop if body.ocr == "hayai" else None,
                 )
             if (

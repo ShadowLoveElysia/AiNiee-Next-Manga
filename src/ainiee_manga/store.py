@@ -415,6 +415,14 @@ class Store(EventStore):
         return project
 
     def instance_bootstrap(self) -> InstanceBootstrap:
+        known = {p.root for p in self._projects.copy().values()}
+        for directory in self.root.glob("*.amproj"):
+            if directory in known or not (directory / "state.sqlite").is_file():
+                continue
+            project = ProjectStore(directory)
+            with self.connect(write=True) as conn:
+                if project.project_id not in self._projects:
+                    self._register(conn, project)
         with self.connect() as conn:
             projects = [
                 self.project(row[0]).metadata() for row in conn.execute("SELECT id FROM catalog ORDER BY id")

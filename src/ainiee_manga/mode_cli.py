@@ -130,7 +130,10 @@ def start_run(project, journal, args):
         )
     if not args.allow_cloud and not local:
         return {"dry_run": True, **preview}
-    if local and preview["translation_pages"]:
+    local_model = getattr(args, "local_model", None)
+    if local_model and (not local or not getattr(args, "local_translator", None)):
+        raise DomainError("OPTIONS_REQUIRED", "Local translation needs an installed model and local mode")
+    if local and preview["translation_pages"] and not local_model:
         raise DomainError("CLOUD_DISABLED", "A missing or outdated script requires consent to send text", 403)
     reviewed = None
     if getattr(args, "reviewed", None):
@@ -161,11 +164,12 @@ def start_run(project, journal, args):
         raise DomainError(
             "OPTIONS_REQUIRED", "Specify --vision-model and --max-calls to authorize a run", 422
         )
-    if preview["translation_pages"] and not args.host_root:
+    if preview["translation_pages"] and not args.host_root and not local_model:
         raise DomainError("HOST_REQUIRED", "Select the trusted AiNiee-Next root for translation", 422)
     options = Options(
         traditional=traditional,
         local_only=local,
+        local_model=local_model,
         recognition_target=target,
         vision_model=traditional.ocr if traditional and not target else args.vision_model,
         until=args.until,
@@ -242,6 +246,8 @@ def execute(project: ProjectStore, args):
             job = start_run(project, journal, args)
         else:
             old = journal.get(args.job_id)
+            if old.options.local_model and not getattr(args, "local_translator", None):
+                raise DomainError("OPTIONS_REQUIRED", "Use the host CLI to resume local translation")
             if old.options.local_only != args.local_only or (args.local_only and args.allow_cloud):
                 raise DomainError(
                     "CLOUD_AUTHORIZATION_REQUIRED", "Use the same authorization as the original job", 422
@@ -257,4 +263,8 @@ def execute(project: ProjectStore, args):
             if not old.options.traditional:
                 CloudProvider(old.options.vision_model, timeout=args.timeout)
             job = journal.resume(args.job_id, retry_unknown=args.retry_unknown, max_calls=args.max_calls)
-        return Pipeline(project, job, args.host_root, args.timeout).execute()
+        pipeline = Pipeline(project, job, args.host_root, args.timeout)
+        if job.options.local_model:
+            pipeline.host = args.local_translator
+            pipeline.rules = pipeline.host.rules
+        return pipeline.execute()

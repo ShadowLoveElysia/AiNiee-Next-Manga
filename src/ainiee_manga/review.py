@@ -31,6 +31,11 @@ def _validated_script(page: Page, request: SetScript) -> PageScript:
         raise DomainError("SCRIPT_DUPLICATE_ITEM", "Item IDs must be unique", 422)
     validate_positions(script.items, page.size)
 
+    for item in script.items:
+        if item.layout and item.layout.bounds:
+            x, y, r, b = item.layout.bounds
+            if not (0 <= x <= r - 9 and r <= page.size.width and 0 <= y <= b - 9 and b <= page.size.height):
+                raise DomainError("SCRIPT_INVALID_BBOX", "Layout is outside the page", 422)
     locked = {item.item_id: item for item in page.script.items if item.locked} if page.script else {}
     unlock = set(request.unlock_item_ids)
     if not unlock.issubset(locked):
@@ -42,6 +47,7 @@ def _validated_script(page: Page, request: SetScript) -> PageScript:
             or not replacement.locked
             or original.source_text != replacement.source_text
             or original.target_text != replacement.target_text
+            or original.layout != replacement.layout
         ):
             raise DomainError(
                 "SCRIPT_LOCK_CONFLICT", "Locked text changed or disappeared", details={"item_id": key}

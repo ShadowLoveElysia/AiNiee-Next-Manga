@@ -77,6 +77,8 @@ class Pipeline:
         self.rules = None
 
     def _prepare_host(self):
+        if self.job.options.local_model and self.host is not None:
+            return
         if self.job.options.local_only:
             raise DomainError("CLOUD_DISABLED", "This job cannot send text to the host", 403)
         if self.host is None:
@@ -177,6 +179,7 @@ class Pipeline:
                     image,
                     self.metadata.source_language,
                     lambda: self.journal.checkpoint(self.job),
+                    detect_blocks=self.job.options.traditional.ocr == "hayai",
                     read_crop={"hayai": hayai.read_crop, "cloud_ocr": self._read_crop}.get(
                         self.job.options.traditional.ocr
                     ),
@@ -201,7 +204,7 @@ class Pipeline:
         def translate():
             return self.host.translate(self.metadata, transcript, previous, self.rules).model_dump()
 
-        result = self.call("translate", key, translate)
+        result = translate() if self.job.options.local_model else self.call("translate", key, translate)
         script = checked_translation(
             page, transcript, PageScript.model_validate(result), self.rules, previous
         )

@@ -90,11 +90,27 @@ def _horizontal(text, font, width):
     return lines
 
 
-def _runs(text, font, size, width, height, vertical):
-    gap = max(1, size // 8)
+def _balanced(lines, font, width):
+    # Move whole words only when both neighbouring lines become more even.
+    for index in range(len(lines) - 1, 0, -1):
+        while " " in lines[index - 1]:
+            prev, last = lines[index - 1].rsplit(" ", 1)
+            merged = last + " " + lines[index]
+            if font.getlength(merged) > width or not prev:
+                break
+            if abs(font.getlength(prev) - font.getlength(merged)) >= abs(
+                font.getlength(lines[index - 1]) - font.getlength(lines[index])
+            ):
+                break
+            lines[index - 1], lines[index] = prev, merged
+    return lines
+
+
+def _runs(text, font, size, width, height, vertical, spacing=0):
+    gap = max(1, size // 8 + spacing)
     if vertical:
         glyphs = [font.getbbox(c) for c in set(text) if c != "\n"]
-        advance = max(size, max(max(r - l, b - t) for l, t, r, b in glyphs))
+        advance = max(size, max(max(r - left, b - t) for left, t, r, b in glyphs))
         count = height // advance
         if not count:
             return None
@@ -126,10 +142,12 @@ def _runs(text, font, size, width, height, vertical):
     lines = _horizontal(text, font, width)
     if not lines:
         return None
+    if "\n" not in text and " " in text and len(text) <= 320:
+        lines = _balanced(lines, font, width)
     boxes = [font.getbbox(line) for line in lines]
     line_height = max(size, max(b - t for _, t, _, b in boxes))
     total = len(lines) * (line_height + gap) - gap
-    if total > height or any(r - l > width for l, _, r, _ in boxes):
+    if total > height or any(r - left > width for left, _, r, _ in boxes):
         return None
     return [
         (line, 0, (height - total) // 2 + i * (line_height + gap), width, line_height)
@@ -138,7 +156,7 @@ def _runs(text, font, size, width, height, vertical):
 
 
 def lettering(
-    text: str, bounds: tuple[int, int], direction: str, preferred: int | None = None
+    text: str, bounds: tuple[int, int], direction: str, preferred: int | None = None, *, spacing: int = 0
 ) -> Image.Image:
     text = text.strip().replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
     w, h = bounds
@@ -157,7 +175,7 @@ def lettering(
     while low <= high:
         size = (low + high) // 2
         font = _font(path, size)
-        runs = _runs(text, font, size, width, height, vertical)
+        runs = _runs(text, font, size, width, height, vertical, spacing)
         if runs and all(
             (box := font.getbbox(s))[2] - box[0] <= cw and box[3] - box[1] <= ch for s, _, _, cw, ch in runs
         ):
@@ -171,13 +189,14 @@ def lettering(
     alpha = Image.new("L", bounds)
     draw = ImageDraw.Draw(alpha)
     for chunk, x, y, cw, ch in runs:
-        l, t, r, b = font.getbbox(chunk)
-        if r - l > cw or b - t > ch:
+        left, t, r, b = font.getbbox(chunk)
+        if r - left > cw or b - t > ch:
             raise DomainError("TEXT_OVERFLOW", "Glyph exceeds region", 422)
-        px, py = inset + x + (cw - r + l) // 2, inset + y + (ch - b + t) // 2
-        if px < 0 or py < 0 or px + r - l > w or py + b - t > h:
+        px, py = inset + x + (cw - r + left) // 2, inset + y + (ch - b + t) // 2
+        if px < 0 or py < 0 or px + r - left > w or py + b - t > h:
             raise DomainError("TEXT_OVERFLOW", "Glyph would be clipped", 422)
-        draw.text((px - l, py - t), chunk, fill=255, font=font)
+        draw.text((px - left, py - t), chunk, fill=255, font=font)
     if not alpha.getbbox():
         raise DomainError("FONT_MISSING", "No visible glyphs", 422)
+    alpha.info.update(font_size=font.size, direction="vertical" if vertical else "horizontal")
     return alpha

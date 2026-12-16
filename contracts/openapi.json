@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "AiNiee Manga",
-    "version": "0.5.0"
+    "version": "0.6.0"
   },
   "paths": {
     "/v1/projects/{project_id}/pages:batch": {
@@ -4207,6 +4207,11 @@
             "title": "Can Edit Languages",
             "default": true
           },
+          "can_edit_layout": {
+            "type": "boolean",
+            "title": "Can Edit Layout",
+            "default": true
+          },
           "render_incremental": {
             "type": "boolean",
             "title": "Render Incremental",
@@ -4898,6 +4903,78 @@
         ],
         "title": "JobSummary"
       },
+      "LayoutStyle": {
+        "properties": {
+          "bounds": {
+            "anyOf": [
+              {
+                "prefixItems": [
+                  {
+                    "type": "integer",
+                    "maximum": 9007199254740991.0,
+                    "minimum": 0.0
+                  },
+                  {
+                    "type": "integer",
+                    "maximum": 9007199254740991.0,
+                    "minimum": 0.0
+                  },
+                  {
+                    "type": "integer",
+                    "maximum": 9007199254740991.0,
+                    "minimum": 0.0
+                  },
+                  {
+                    "type": "integer",
+                    "maximum": 9007199254740991.0,
+                    "minimum": 0.0
+                  }
+                ],
+                "type": "array",
+                "maxItems": 4,
+                "minItems": 4
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bounds"
+          },
+          "font_size": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 180.0,
+                "minimum": 7.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Font Size"
+          },
+          "spacing": {
+            "type": "integer",
+            "maximum": 40.0,
+            "minimum": -3.0,
+            "title": "Spacing",
+            "default": 0
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "horizontal",
+              "vertical"
+            ],
+            "title": "Direction",
+            "default": "auto"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "LayoutStyle"
+      },
       "Line": {
         "properties": {
           "reading_order": {
@@ -5056,6 +5133,23 @@
       },
       "Options": {
         "properties": {
+          "local_model": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "hymt-q4",
+                  "hymt-q6",
+                  "index-q4",
+                  "index-q6"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Local Model"
+          },
           "traditional": {
             "anyOf": [
               {
@@ -5173,7 +5267,7 @@
           "script": {
             "anyOf": [
               {
-                "$ref": "#/components/schemas/PageScript"
+                "$ref": "#/components/schemas/PageScript-Output"
               },
               {
                 "type": "null"
@@ -5333,7 +5427,62 @@
         ],
         "title": "Page"
       },
-      "PageScript": {
+      "PageScript-Input": {
+        "properties": {
+          "page_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,128}$",
+            "title": "Page Id"
+          },
+          "source_sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Source Sha256"
+          },
+          "rules_digest": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Rules Digest"
+          },
+          "context_digest": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Context Digest"
+          },
+          "page_summary": {
+            "type": "string",
+            "maxLength": 16384,
+            "title": "Page Summary",
+            "default": ""
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ScriptItem"
+            },
+            "type": "array",
+            "maxItems": 1000,
+            "minItems": 1,
+            "title": "Items"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "page_id",
+          "source_sha256",
+          "rules_digest",
+          "items"
+        ],
+        "title": "PageScript"
+      },
+      "PageScript-Output": {
         "properties": {
           "page_id": {
             "type": "string",
@@ -5600,6 +5749,16 @@
             "pattern": "^[a-zA-Z0-9_-]{1,128}$",
             "title": "Item Id"
           },
+          "layout": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LayoutStyle"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "target_text": {
             "type": "string",
             "maxLength": 16384,
@@ -5638,7 +5797,7 @@
             "title": "Expected Revision"
           },
           "script": {
-            "$ref": "#/components/schemas/PageScript"
+            "$ref": "#/components/schemas/PageScript-Input"
           },
           "unlock_item_ids": {
             "items": {

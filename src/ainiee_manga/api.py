@@ -150,7 +150,7 @@ def create_app(data_dir: Path, token: str, *, execution: WebExecution | None = N
             },
             export_formats=["png", "cbz"],
             export_transports=["local_cli", "download"],
-            agent={"runtime": unavailable, "image_generation": unavailable},
+            agent={"runtime": unavailable, "image_generation": unavailable, "layout_cli": {"status": "ready"}},
             max_upload_bytes=MAX_UPLOAD_BYTES,
             max_page_pixels=MAX_PAGE_PIXELS,
         )

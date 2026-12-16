@@ -141,24 +141,33 @@ def _render(run: Pipeline, page: Page, original, mask, index, feedback, info) ->
 
 
 def _register(run: Pipeline, page: Page, asset: Asset, *, clean_plate: str | None = None):
+    # A late render remains inspectable, but its original script binding prevents adoption.
     current = run.project.page(page.id)
+    edit_id = "candidate_" + digest(
+        [run.job.id, page.id, page.script_hash, page.script_revision, asset.id, current.revision]
+    )
+    return _attach(run.project, page, asset, edit_id, clean_plate, expected=current.revision)
+
+
+def _attach(project, page, asset, edit_id, clean_plate=None, *, expected=None):
+    if expected is None:
+        expected = page.revision
     candidate_type = LocalCandidate if clean_plate else AddCandidate
     request = candidate_type(
         **({"clean_plate": clean_plate} if clean_plate else {}),
-        client_edit_id="candidate_"
-        + digest([run.job.id, page.id, page.script_hash, page.script_revision, asset.id, current.revision]),
-        expected_revision=current.revision,
+        client_edit_id=edit_id,
+        expected_revision=expected,
         asset_id=asset.id,
         script_revision=page.script_revision,
         script_hash=page.script_hash,
     )
-    receipt = run.project.edit(page.project_id, request, "candidate", page.id)
-    updated = run.project.page(page.id)
+    receipt = project.edit(page.project_id, request, "candidate", page.id)
+    updated = project.page(page.id)
     if (
         updated.script_hash != page.script_hash
         or updated.script_revision != page.script_revision
         or updated.revision != receipt.page_revision
-        or current.revision != page.revision
+        or expected != page.revision
     ):
         raise DomainError("EDIT_CONFLICT", "Page changed while the image was being prepared")
     candidate = next(
@@ -170,6 +179,33 @@ def _register(run: Pipeline, page: Page, asset: Asset, *, clean_plate: str | Non
         and item.script_revision == page.script_revision
     )
     return updated, candidate
+
+
+def blend_candidates(project, page_id, base, overlay, mask_path, revision, edit_id):
+    """Merge current renders locally and retain the human decision on the original page."""
+    from .review import _matches_script
+    from .assets import is_link
+
+    page = project.page(page_id)
+    if page.revision != revision or page.language_stale or not page.script:
+        raise DomainError("EDIT_CONFLICT", "Reload this page before blending")
+    candidates = {c.id: c for c in page.candidates if c.status != "stale" and _matches_script(page, c)}
+    if base == overlay or base not in candidates or overlay not in candidates:
+        raise DomainError("CANDIDATE_STALE", "Choose two current candidates")
+    if is_link(mask_path) or not mask_path.is_file():
+        raise DomainError("MASK_INVALID", "Expected a local grayscale PNG")
+    with mask_path.open("rb") as stream:
+        mask_asset = ingest_asset(project, stream)
+    with (
+        working(project, project.asset(candidates[base].asset_id)) as original,
+        working(project, project.asset(candidates[overlay].asset_id)) as repaint,
+        read_mask(project, mask_asset.id, original.size) as mask,
+        compose(original, repaint, mask) as result,
+    ):
+        asset = ingest_asset(project, BytesIO(_png(result)))
+    key = edit_id or "blend_" + digest([page.id, revision, base, overlay, mask_asset.content_hash])
+    updated, candidate = _attach(project, page, asset, key)
+    return {"id": candidate.id, "page_id": page.id, "revision": updated.revision, "status": candidate.status}
 
 
 def _review(run: Pipeline, page: Page, original, asset: Asset, mask):

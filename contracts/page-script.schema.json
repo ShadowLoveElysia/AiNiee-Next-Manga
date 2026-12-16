@@ -1,6 +1,80 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$defs": {
+    "LayoutStyle": {
+      "additionalProperties": false,
+      "properties": {
+        "bounds": {
+          "anyOf": [
+            {
+              "maxItems": 4,
+              "minItems": 4,
+              "prefixItems": [
+                {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "maximum": 9007199254740991,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              ],
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Bounds"
+        },
+        "font_size": {
+          "anyOf": [
+            {
+              "maximum": 180,
+              "minimum": 7,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Font Size"
+        },
+        "spacing": {
+          "default": 0,
+          "maximum": 40,
+          "minimum": -3,
+          "title": "Spacing",
+          "type": "integer"
+        },
+        "direction": {
+          "default": "auto",
+          "enum": [
+            "auto",
+            "horizontal",
+            "vertical"
+          ],
+          "title": "Direction",
+          "type": "string"
+        }
+      },
+      "title": "LayoutStyle",
+      "type": "object"
+    },
     "ScriptItem": {
       "additionalProperties": false,
       "properties": {
@@ -71,6 +145,17 @@
           "pattern": "^[a-zA-Z0-9_-]{1,128}$",
           "title": "Item Id",
           "type": "string"
+        },
+        "layout": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LayoutStyle"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "target_text": {
           "maxLength": 16384,

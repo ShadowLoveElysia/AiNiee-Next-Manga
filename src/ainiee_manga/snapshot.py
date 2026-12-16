@@ -86,5 +86,12 @@ def snapshot_project(project: ProjectStore, destination: Path) -> Bootstrap:
         frozen = ProjectStore(root)
         # Include assets reachable only through history, including undone page imports.
         snapshot = _check(frozen, source_root=project.root)
+        from .delivery import _source_names
+
+        names = _source_names(project)
+        if names:
+            _write_json(
+                root / "source-names.json", {p.id: names[p.id] for p in snapshot.pages if p.id in names}
+            )
         _write_views(root, snapshot)
     return snapshot

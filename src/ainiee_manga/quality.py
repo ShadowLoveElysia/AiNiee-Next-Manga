@@ -118,7 +118,7 @@ class _Pixels:
             self.worst_block = max(self.worst_block, changed / count)
 
 
-def _scan(original, candidate, script, mask) -> tuple[_Pixels, Counter[str]]:
+def _scan(original, candidate, script, mask, printed=None) -> tuple[_Pixels, Counter[str]]:
     stats = _Pixels()
     changed_items = Counter()
     for tile in _blocks(*original.size):
@@ -132,6 +132,11 @@ def _scan(original, candidate, script, mask) -> tuple[_Pixels, Counter[str]]:
         outside = Image.new("L", delta.size, 255)
         visible = None
         for item in script.items:
+            if printed and item.item_id in printed:
+                letters = _intersection(tile, printed[item.item_id])
+                if letters:
+                    a, b, c, d = letters
+                    outside.paste(0, (a - tile[0], b - tile[1], c - tile[0], d - tile[1]))
             overlap = _intersection(tile, item.approx_bbox)
             if overlap is None:
                 continue
@@ -231,7 +236,7 @@ def assess(
         raise DomainError("SCRIPT_DUPLICATE_ITEM", "Item IDs must be unique", 422)
 
     issues = []
-    stats, changes = _scan(original, candidate, script, mask)
+    stats, changes = _scan(original, candidate, script, mask, printed)
     ratio = stats.changed / max(stats.outside, 1)
     mean = stats.total_delta / max(stats.outside, 1)
     if stats.mask_violations:

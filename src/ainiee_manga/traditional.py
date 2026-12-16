@@ -9,7 +9,8 @@ from .assets import ingest_asset
 from .errors import DomainError
 from .quality import assess
 from .rendering import _png, _register, working
-from .typesetting import lettering
+from .layout import fit, plan_areas
+from . import vision_models
 
 
 def _screen_tone(original, box):
@@ -42,7 +43,7 @@ def _screen_tone(original, box):
     return np.concatenate((left, right), axis=1)
 
 
-def _repair(tile, original, box):
+def _repair(tile, original, box, detected=None):
     # Estimate paper from the perimeter. Only the high-contrast ink mask may be replaced.
     w, h = tile.size
     rim = Image.new("L", tile.size, 255)
@@ -86,6 +87,11 @@ def _repair(tile, original, box):
     limit = int(np.median(gray))
     ink_mask = (gray < min(145, limit - 65)) if light else (gray > max(110, limit + 65))
     pixels = ink_mask.astype(np.uint8) * 255
+    if detected is not None:
+        support = cv2.dilate(np.array(detected.crop(box)), np.ones((5, 5), np.uint8))
+        refined = cv2.bitwise_and(pixels, support)
+        if refined.sum() >= 0.85 * pixels.sum():
+            pixels = refined
     if not pixels.any() or ink_mask.mean() > 0.48:
         raise DomainError("BACKGROUND_COMPLEX", "Review the text area before inpainting")
     tone = _screen_tone(original, box) if light else None
@@ -96,12 +102,19 @@ def _repair(tile, original, box):
     pixels = cv2.dilate(pixels, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
     if (pixels > 0).mean() > 0.86:
         raise DomainError("BACKGROUND_COMPLEX", "Not enough surrounding paper")
-    result = cv2.inpaint(np.array(tile.convert("RGB")), pixels, 3, cv2.INPAINT_TELEA)
-    tile.paste(Image.fromarray(result), (0, 0), Image.fromarray(pixels))
+    result = vision_models.inpaint(original, box, pixels)
+    if result is None:
+        result = Image.fromarray(cv2.inpaint(np.array(tile.convert("RGB")), pixels, 3, cv2.INPAINT_TELEA))
+    tile.paste(result, (0, 0), Image.fromarray(pixels))
     return ink, em, True
 
 
-def compose_page(original, items, direction, checkpoint):
+def compose_page(original, items, direction, checkpoint, *, plan=None):
+    if plan is None:
+        plan = {}
+    detected = None
+    if vision_models._model("ctd") and original.height <= 2048:
+        _, detected = vision_models.text_regions(original)
     clean = original.copy()
     styles = []
     complex_background = False
@@ -117,37 +130,48 @@ def compose_page(original, items, direction, checkpoint):
         ):
             raise DomainError("TEXT_OVERFLOW", "Adjust text regions")
         with clean.crop(item.approx_bbox) as tile:
-            ink, em, textured = _repair(tile, original, item.approx_bbox)
+            ink, em, textured = _repair(tile, original, item.approx_bbox, detected)
             complex_background |= textured
             clean.paste(tile, (x, y))
             styles.append((ink, em, textured))
+    areas = plan_areas(clean, original, items, checkpoint)
     result = clean.copy()
     occupied = Image.new("L", original.size)
     printed = {}
     for item, (color, em, textured) in zip(items, styles, strict=True):
         checkpoint()
-        x, y, r, b = item.approx_bbox
-        with lettering(item.target_text, (r - x, b - y), direction, em) as alpha:
-            if ImageChops.multiply(occupied.crop(item.approx_bbox), alpha).getbbox():
+        bounds, alpha, record = fit(item, areas.get(item.item_id), direction, em, original.size)
+        x, y, r, b = bounds
+        plan[item.item_id] = record
+        with alpha:
+            if ImageChops.multiply(occupied.crop(bounds), alpha).getbbox():
                 raise DomainError("TEXT_OVERFLOW", "Overlapping translated text")
             if textured:
                 outline = 255 - color
-                result.paste(
-                    (outline, outline, outline, 255), item.approx_bbox, alpha.filter(ImageFilter.MaxFilter(3))
-                )
-            result.paste((color, color, color, 255), item.approx_bbox, alpha)
-            occupied.paste(255, item.approx_bbox, alpha)
+                result.paste((outline, outline, outline, 255), bounds, alpha.filter(ImageFilter.MaxFilter(3)))
+            result.paste((color, color, color, 255), bounds, alpha)
+            occupied.paste(255, bounds, alpha)
             left, top, right, bottom = alpha.getbbox()
             printed[item.item_id] = (x + left, y + top, x + right, y + bottom)
+        record["printed"] = printed[item.item_id]
     return clean, result, complex_background, printed
 
 
-def _proofread(image, language, printed, check):
+def _proofread(image, language, printed, check, *, enhanced=False):
     """Pair wrapped lines geometrically, without consulting the target strings."""
     from .models import Observation
     from .planning import VisionPage
 
-    observed = local_ocr.recognize(image, language, check, for_layout=False)
+    from .hayai import read_crop
+
+    observed = local_ocr.recognize(
+        image,
+        language,
+        check,
+        for_layout=False,
+        read_crop=read_crop if enhanced else None,
+        detect_blocks=enhanced,
+    )
     groups = {}
     items = []
     for line in observed.items:
@@ -190,8 +214,9 @@ def render_traditional(run, page):
     job.stage = "typeset"
     journal.save(job)
     with working(run.project, page.source) as original:
+        plan = {}
         clean, result, textured, printed = compose_page(
-            original, page.script.items, job.options.traditional.direction, check
+            original, page.script.items, job.options.traditional.direction, check, plan=plan
         )
         with clean, result:
             check()
@@ -204,16 +229,32 @@ def render_traditional(run, page):
             observed = None
             if local_ocr.available():
                 try:
-                    observed = _proofread(result, run.metadata.target_language, printed, check)
+                    observed = _proofread(
+                        result,
+                        run.metadata.target_language,
+                        printed,
+                        check,
+                        enhanced=job.options.traditional.ocr == "hayai",
+                    )
                 except DomainError as exc:
                     if exc.code not in {"OCR_MISSING", "OCR_LIMIT", "OCR_FAILED"}:
                         raise
             report = assess(original, result, page.script, observed, printed=printed)
+            if any(record["size"] < 10 for record in plan.values()):
+                report.issues.append("small_type")
+                report.passed = False
             if textured:
                 report.issues.append("textured_background")
                 report.passed = False
             journal.report(
-                job, 1, {"candidate_id": candidate.id, "script_hash": page.script_hash, **report.model_dump()}
+                job,
+                1,
+                {
+                    "candidate_id": candidate.id,
+                    "script_hash": page.script_hash,
+                    "layout": plan,
+                    **report.model_dump(),
+                },
             )
             return {
                 "state": "needs_review",

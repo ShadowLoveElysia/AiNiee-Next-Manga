@@ -42,6 +42,7 @@ class Capabilities(Model):
     stages: dict[str, Capability]
     agent: dict[str, Capability]
     can_edit_languages: bool = True
+    can_edit_layout: bool = True
     render_incremental: bool = False
     export_formats: list[str] = Field(default_factory=list)
     export_transports: list[str] = Field(default_factory=list)
@@ -104,7 +105,15 @@ class Line(Observation):
     item_id: Id
 
 
+class LayoutStyle(Model):
+    bounds: tuple[Revision, Revision, Revision, Revision] | None = None
+    font_size: int | None = Field(default=None, strict=True, ge=7, le=180)
+    spacing: int = Field(default=0, strict=True, ge=-3, le=40)
+    direction: Literal["auto", "horizontal", "vertical"] = "auto"
+
+
 class ScriptItem(Line):
+    layout: LayoutStyle | None = Field(default=None, exclude_if=lambda value: value is None)
     target_text: Text
     locked: bool = Field(default=False, strict=True)
 
