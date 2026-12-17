@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import Field, ValidationError
 
 from .errors import DomainError
-from .models import Digest, Id, Model, PageScript, Project, Revision, ScriptItem, Text
+from .models import FailureInfo, Digest, Id, Model, PageScript, Project, Revision, ScriptItem, Text
 from .planning import CONTEXT_PAGES
 from .storage import encode
 
@@ -105,7 +105,9 @@ class HostTranslator:
             )
         except subprocess.TimeoutExpired:
             code = "OUTCOME_UNKNOWN" if operation == "translate" else "HOST_UNAVAILABLE"
-            raise DomainError(code, "Host timed out while awaiting a response", 504) from None
+            raise DomainError(
+                code, "Host timed out while awaiting a response", 504, {"reason": "timeout"}
+            ) from None
         except OSError:
             raise DomainError("HOST_UNAVAILABLE", "Cannot start the host interpreter", 503) from None
         if result.returncode == 2:
@@ -116,6 +118,20 @@ class HostTranslator:
             raise DomainError("HOST_RULES_CHANGED", "Translation settings changed during the run")
         if result.returncode == 4:
             raise DomainError("HOST_CHECK_FAILED", "The host rejected the translated text", 422)
+        if result.returncode == 5 and operation == "translate":
+            try:
+                info = FailureInfo.model_validate_json(result.stdout)
+            except ValidationError:
+                info = FailureInfo(reason="unconfirmed")
+            code = "OUTCOME_UNKNOWN"
+            if not info.partial:
+                code = {
+                    "connect": "HOST_CONNECT",
+                    "rejected": "HOST_REJECTED",
+                    "decode": "HOST_CHECK_FAILED",
+                    "prepare": "HOST_CONFIGURATION",
+                }.get(info.reason, code)
+            raise DomainError(code, "Text translation interrupted", 409, info.model_dump(exclude_none=True))
         if result.returncode != 0:
             code = "OUTCOME_UNKNOWN" if operation == "translate" else "HOST_UNAVAILABLE"
             raise DomainError(code, "The host did not confirm the operation", 503)
@@ -123,7 +139,7 @@ class HostTranslator:
             return _Result.model_validate_json(result.stdout)
         except ValidationError:
             code = "OUTCOME_UNKNOWN" if operation == "translate" else "HOST_PROTOCOL"
-            raise DomainError(code, "Invalid host response", 502) from None
+            raise DomainError(code, "Invalid host response", 502, {"reason": "protocol"}) from None
 
     def describe(self, project: Project) -> str:
         return self._invoke(project, "describe").rules_digest

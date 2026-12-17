@@ -67,14 +67,26 @@ def read_crop(image: Image.Image) -> str:
     with _LOCK:
         try:
             with image.convert("RGB") as region:
-                from .vision_models import providers
+                from .vision_models import providers, note_device
 
+                fallback = False
                 try:
-                    text = _reader().ocr(region)
+                    reader = _reader()
+                    text = reader.ocr(region)
                 except Exception:
                     if len(providers()) == 1:
                         raise
-                    text = _reader(True).ocr(region)
+                    reader = _reader(True)
+                    text = reader.ocr(region)
+                    fallback = True
+                for label, attr in (("Hayai", "prefill_sess"), ("Hayai decode", "decode_sess")):
+                    session = getattr(reader, attr, None)
+                    if session is not None:
+                        note_device(
+                            label,
+                            session.get_providers(),
+                            True if fallback else "unavailable" if len(providers()) > 1 else False,
+                        )
             if isinstance(text, str):
                 return text
         except DomainError:

@@ -228,6 +228,18 @@ def assess(
     printed: dict[str, Box] | None = None,
 ) -> QAReport:
     """Check the final composed image and an independent transcription of that exact image."""
+    from .margins import keep
+
+    excluded = [it.approx_bbox for it in script.items if keep(it, original.size)]
+    if excluded:
+        script = script.model_copy(
+            update={"items": [it for it in script.items if not keep(it, original.size)]}
+        )
+        if observed:
+            items = [
+                it for it in observed.items if not any(_intersection(it.approx_bbox, bb) for bb in excluded)
+            ]
+            observed = observed.model_copy(update={"items": items, "has_text": bool(items)})
     _validate_images(original, candidate, mask)
     frame = (0, 0, *original.size)
     size = Size(width=original.width, height=original.height)

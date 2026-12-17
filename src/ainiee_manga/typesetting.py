@@ -18,7 +18,9 @@ _VERTICAL = str.maketrans("，。、！？：；（）「」『』…—", "︐�
 @lru_cache(maxsize=1)
 def _fonts():
     windows = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-    paths = [windows / name for name in ("msyh.ttc", "msgothic.ttc", "malgun.ttf", "arial.ttf")]
+    paths = [
+        windows / name for name in ("msyh.ttc", "YuGothM.ttc", "msgothic.ttc", "malgun.ttf", "arial.ttf")
+    ]
     paths += [
         Path("/System/Library/Fonts/PingFang.ttc"),
         Path("/System/Library/Fonts/Hiragino Sans GB.ttc"),
@@ -46,7 +48,10 @@ def _missing(path: Path, char: str) -> bool:
 
 def _choose(text: str):
     chars = {c for c in text if not c.isspace()}
-    for path in _fonts():
+    choices = _fonts()
+    if not os.environ.get("AINIEE_MANGA_FONT") and re.search(r"[ぁ-ヿ]", text):
+        choices = sorted(choices, key=lambda p: p.name not in {"YuGothM.ttc", "msgothic.ttc"})
+    for path in choices:
         try:
             if not any(_missing(path, c) for c in chars):
                 return path
@@ -107,7 +112,7 @@ def _balanced(lines, font, width):
 
 
 def _runs(text, font, size, width, height, vertical, spacing=0):
-    gap = max(1, size // 8 + spacing)
+    gap = max(1, (round(size * 0.20) if vertical else size // 8) + spacing)
     if vertical:
         glyphs = [font.getbbox(c) for c in set(text) if c != "\n"]
         advance = max(size, max(max(r - left, b - t) for left, t, r, b in glyphs))
@@ -119,7 +124,16 @@ def _runs(text, font, size, width, height, vertical, spacing=0):
             while part:
                 remaining = (len(part) + count - 1) // count
                 n = (len(part) + remaining - 1) // remaining
-                if n < len(part) and (part[n] in _CLOSING or part[n - 1] in _OPENING):
+                while (
+                    n > 0
+                    and n < len(part)
+                    and (
+                        part[n] in _CLOSING
+                        or part[n] in "︐︒︑︕︖︓︔︶﹂﹄"
+                        or part[n - 1] in _OPENING
+                        or part[n - 1] in "︵﹁﹃"
+                    )
+                ):
                     n -= 1
                 if n == 0:
                     return None
@@ -195,7 +209,18 @@ def lettering(
         px, py = inset + x + (cw - r + left) // 2, inset + y + (ch - b + t) // 2
         if px < 0 or py < 0 or px + r - left > w or py + b - t > h:
             raise DomainError("TEXT_OVERFLOW", "Glyph would be clipped", 422)
-        draw.text((px - left, py - t), chunk, fill=255, font=font)
+        if vertical and chunk in "、。，︐︒︑":
+            px = inset + x + cw - (r - left) - max(0, size // 10)
+            py = inset + y + size // 10
+        if vertical and chunk in "ー―—…‥" and r - left > 2 * (b - t):
+            glyph = Image.new("L", (r - left, b - t))
+            ImageDraw.Draw(glyph).text((-left, -t), chunk, fill=255, font=font)
+            rotated = glyph.transpose(Image.Transpose.ROTATE_270)
+            alpha.paste(
+                rotated, (inset + x + (cw - rotated.width) // 2, inset + y + (ch - rotated.height) // 2)
+            )
+        else:
+            draw.text((px - left, py - t), chunk, fill=255, font=font)
     if not alpha.getbbox():
         raise DomainError("FONT_MISSING", "No visible glyphs", 422)
     alpha.info.update(font_size=font.size, direction="vertical" if vertical else "horizontal")

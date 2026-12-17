@@ -150,7 +150,11 @@ def create_app(data_dir: Path, token: str, *, execution: WebExecution | None = N
             },
             export_formats=["png", "cbz"],
             export_transports=["local_cli", "download"],
-            agent={"runtime": unavailable, "image_generation": unavailable, "layout_cli": {"status": "ready"}},
+            agent={
+                "runtime": unavailable,
+                "image_generation": unavailable,
+                "layout_cli": {"status": "ready"},
+            },
             max_upload_bytes=MAX_UPLOAD_BYTES,
             max_page_pixels=MAX_PAGE_PIXELS,
         )
@@ -170,7 +174,16 @@ def create_app(data_dir: Path, token: str, *, execution: WebExecution | None = N
     @app.get("/v1/projects/{project_id}/bootstrap", response_model=Bootstrap)
     def bootstrap(project_id: str):
         snapshot = store.bootstrap(project_id)
+        from .margins import marked
+
         snapshot.stale_pages = sorted(stale_pages(snapshot.pages))
+        for page in snapshot.pages:
+            if page.script:
+                marks = [
+                    it.item_id for it in page.script.items if marked(it, (page.size.width, page.size.height))
+                ]
+                if marks:
+                    snapshot.margin_ids[page.id] = marks
         return snapshot
 
     @app.get("/v1/projects/{project_id}/jobs/{job_id}", response_model=JobDetails)
@@ -181,6 +194,16 @@ def create_app(data_dir: Path, token: str, *, execution: WebExecution | None = N
     def cancel_job(project_id: str, job_id: str):
         Journal(store.project(project_id)).cancel(job_id)
         return {"id": job_id, "cancel_requested": True}
+
+    @app.post("/v1/projects/{project_id}/jobs/{job_id}:pause")
+    def pause_job(project_id: str, job_id: str):
+        Journal(store.project(project_id)).control(job_id, "pause")
+        return {"id": job_id, "pause_requested": True}
+
+    @app.post("/v1/projects/{project_id}/jobs/{job_id}:terminate")
+    def terminate_job(project_id: str, job_id: str):
+        Journal(store.project(project_id)).control(job_id, "terminate")
+        return {"id": job_id, "terminate_requested": True}
 
     @app.patch("/v1/projects/{project_id}", response_model=EditResult)
     def rename(project_id: str, body: RenameProject):

@@ -8,7 +8,7 @@ from .assets import verified_blob
 from .errors import DomainError
 from .host import HostTranslator
 from .jobs import Job, Journal
-from .models import Page, PageScript
+from .models import FailureInfo, Page, PageScript, Line, SetScript
 from .planning import (
     HostScript,
     Transcript,
@@ -18,6 +18,7 @@ from .planning import (
     context_stale,
     digest,
 )
+from .margins import separate, marked
 from .providers import VISION_VERSION, CloudProvider, VisionService, require_credentials, vision_service
 from .rendering import render_page
 from .store import ProjectStore
@@ -90,6 +91,9 @@ class Pipeline:
                 self.host_root, volume_index=self.job.options.volume_index, timeout=self.timeout
             )
             self.rules = self.host.describe(self.metadata)
+            if self.job.text_rules and self.job.text_rules != self.rules:
+                raise DomainError("HOST_RULES_CHANGED", "Translation settings changed")
+            self.job.text_rules = self.rules
 
     def call(self, stage: str, fingerprint: str, send: Callable[[], dict]) -> dict:
         """Only definite rejections get an automatic retry. An interrupted submission remains unresolved."""
@@ -107,6 +111,8 @@ class Pipeline:
                 result = send()
             except DomainError as exc:
                 self.journal.finish(seq, error=exc.code)
+                if exc.code.startswith(("HOST_", "OUTCOME_")) and exc.details.get("reason"):
+                    self.job.diagnostic = FailureInfo.model_validate(exc.details)
                 if retry >= self.job.options.retries or exc.code not in {"RATE_LIMITED", "MODEL_INVALID"}:
                     raise
                 if exc.code == "RATE_LIMITED":
@@ -167,6 +173,26 @@ class Pipeline:
         from . import hayai, local_ocr
         from .rendering import working
 
+        from .vision_models import recognition_revision, device_snapshot
+
+        mode = self.job.options.traditional
+        key = digest(
+            [
+                "local-ocr-v2",
+                self.job.id,
+                page.id,
+                page.source.working_hash,
+                page.revision,
+                self.metadata.source_language,
+                mode.ocr,
+                recognition_revision(mode.ocr),
+                self.job.options.recognition_target,
+                self.job.reviewed.model_dump() if self.job.reviewed else None,
+            ]
+        )
+        cached = self.journal.recognized(self.job.id, page.id, key)
+        if cached and cached.page_id == page.id and cached.source_sha256 == page.source.content_hash:
+            return key, cached
         if self.job.reviewed:
             transcript = self.job.reviewed
             if transcript.page_id != page.id or transcript.source_sha256 != page.source.content_hash:
@@ -185,11 +211,90 @@ class Pipeline:
                     ),
                 )
             transcript = bind_observations(page, observed)
-        key = digest(["local-ocr-v1", transcript.model_dump()])
+        self.job.devices.update(device_snapshot())
         self.journal.save_local_ocr(self.job, key, transcript.model_dump())
         return key, transcript
 
+    def _single_text(self, page, transcript):
+        key = digest(
+            ["single-text", self.job.id, page.id, page.revision, transcript.model_dump(), self.rules]
+        )
+        result = self.call(
+            "translate",
+            key,
+            lambda: self.host.translate(self.metadata, transcript, [], self.rules).model_dump(),
+        )
+        returned = PageScript.model_validate(result)
+        if len(returned.items) != 1 or returned.items[0].item_id != transcript.items[0].item_id:
+            raise DomainError("HOST_ITEMS_INVALID", "Unexpected item")
+        return key, returned.items[0].target_text
+
+    def _region(self, page):
+        opts = self.job.options
+        transcript = self.job.reviewed
+        if (
+            not transcript
+            or page.id != transcript.page_id
+            or len(transcript.items) != 1
+            or transcript.items[0].item_id != opts.region_id
+            or page.revision != opts.region_revision
+            or page.source.content_hash != transcript.source_sha256
+            or page.language_stale
+        ):
+            raise DomainError("EDIT_CONFLICT", "Region no longer matches this page")
+        self._prepare_host()
+        self._single_text(page, transcript)
+        if self.project.page(page.id).revision != page.revision:
+            raise DomainError("EDIT_CONFLICT", "Region changed during translation")
+        return {"state": "region", "item_id": opts.region_id}
+
+    def _mark(self, page):
+        opts = self.job.options
+        if not page.script or page.language_stale or page.revision != opts.mark_revision:
+            raise DomainError("EDIT_CONFLICT", "Refresh this page")
+        item = next((i for i in page.script.items if i.item_id == opts.mark_id), None)
+        if not item or item.locked or not marked(item, (page.size.width, page.size.height)):
+            raise DomainError("SCRIPT_LOCK_CONFLICT", "Select an unlocked margin label")
+        self._prepare_host()
+        line = Line.model_validate(item.model_dump(include=set(Line.model_fields)))
+        transcript = Transcript(page_id=page.id, source_sha256=page.source.content_hash, items=[line])
+        key, translated = self._single_text(page, transcript)
+        edited = item.model_copy(
+            update={
+                "target_text": translated,
+                "is_mark": True,
+                "mark_translated": True,
+                "keep_original": False,
+            }
+        )
+        script = page.script.model_copy(
+            update={"items": [edited if i.item_id == item.item_id else i for i in page.script.items]}
+        )
+        self.project.edit(
+            page.project_id,
+            SetScript(script=script, expected_revision=page.revision, client_edit_id="mark_" + key),
+            "script",
+            page.id,
+        )
+        return {"state": "scripted", "item_id": item.item_id}
+
     def _translate(self, page: Page, transcript: Transcript, previous: list[PageScript]) -> Page:
+        for line in transcript.items:
+            if marked(line, (page.size.width, page.size.height)):
+                line.is_mark = True
+        complete = transcript
+        transcript, kept = separate(page, transcript)
+        history = [
+            p.model_copy(
+                update={
+                    "items": [i for i in p.items if not i.is_mark and not i.keep_original],
+                    "page_summary": "" if any(i.is_mark for i in p.items) else p.page_summary,
+                }
+            )
+            for p in previous
+        ]
+        if transcript.items:
+            self._prepare_host()
         key = digest(
             [
                 "host-v1",
@@ -202,12 +307,33 @@ class Pipeline:
         )
 
         def translate():
-            return self.host.translate(self.metadata, transcript, previous, self.rules).model_dump()
+            return self.host.translate(self.metadata, transcript, history, self.rules).model_dump()
 
-        result = translate() if self.job.options.local_model else self.call("translate", key, translate)
+        if transcript.items:
+            result = translate() if self.job.options.local_model else self.call("translate", key, translate)
+            script = PageScript.model_validate(result)
+            if kept:
+                by_id = {i.item_id: i for i in script.items}
+                if set(by_id) != {it.item_id for it in transcript.items} or len(by_id) != len(script.items):
+                    raise DomainError("HOST_ITEMS_INVALID", "Unexpected translation items")
+                by_id.update(kept)
+                script = script.model_copy(update={"items": [by_id[i.item_id] for i in complete.items]})
+        else:
+            script = PageScript(
+                page_id=page.id,
+                source_sha256=page.source.content_hash,
+                rules_digest="0" * 64,
+                items=list(kept.values()),
+            )
         script = checked_translation(
-            page, transcript, PageScript.model_validate(result), self.rules, previous
+            page, complete, script, self.rules if transcript.items else "0" * 64, previous
         )
+        if self.job.options.traditional and self.job.options.traditional.direction != "auto":
+            from .models import LayoutStyle
+
+            for line in script.items:
+                if not line.locked and not line.layout and not line.is_mark:
+                    line.layout = LayoutStyle(direction=self.job.options.traditional.direction)
         request = HostScript(
             client_edit_id="script_" + digest([self.job.id, key, page.revision]),
             expected_revision=page.revision,
@@ -221,6 +347,10 @@ class Pipeline:
 
     def _page(self, page: Page, result: dict):
         opts = self.job.options
+        if opts.region_id:
+            return self._region(page)
+        if opts.mark_id:
+            return self._mark(page)
         if page.text_presence == "none_confirmed":
             return {"state": "no_text"}
         if opts.until == "recognize":
@@ -242,7 +372,6 @@ class Pipeline:
             result.update(transcript=key, items=len(transcript.items))
             if not transcript.items:
                 return {"state": "needs_review", "issues": ["confirm_no_text"]}
-            self._prepare_host()
             page = self._translate(page, transcript, previous)
         if opts.until == "translate":
             return {"state": "scripted", "script_hash": page.script_hash}
@@ -253,6 +382,9 @@ class Pipeline:
         return render_page(self, page)
 
     def execute(self) -> dict:
+        from .vision_models import reset_devices, device_snapshot
+
+        reset_devices()
         job = self.job
         try:
             for key in job.pages:
@@ -269,6 +401,10 @@ class Pipeline:
                     if exc.code not in _REVIEW_ERRORS:
                         raise
                     result.update(state="needs_review", issues=[exc.code])
+                    if job.diagnostic:
+                        result["diagnostic"] = job.diagnostic.model_dump(exclude_none=True)
+                        job.diagnostic = None
+                job.devices.update(device_snapshot())
                 job.results[key] = result
                 self.journal.save(job)
             self.journal.checkpoint(job)
@@ -282,9 +418,13 @@ class Pipeline:
             job.error = exc.code if isinstance(exc, DomainError) else "CANCELLED"
             job.status = {
                 "OUTCOME_UNKNOWN": "outcome_unknown",
+                "HOST_CONNECT": "paused",
+                "HOST_REJECTED": "paused",
                 "BUDGET_EXHAUSTED": "paused",
                 "RATE_LIMITED": "paused",
                 "CANCELLED": "cancelled",
+                "PAUSED": "paused",
+                "TERMINATED": "terminated",
             }.get(job.error, "failed")
         except Exception:
             job.status, job.error = "failed", "PIPELINE_ERROR"

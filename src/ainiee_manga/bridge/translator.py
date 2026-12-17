@@ -10,6 +10,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
+class StageFailure(Exception):
+    def __init__(self, diagnostic):
+        self.diagnostic = diagnostic
+
+
 class Rejected(Exception):
     """A completed text response failed the host checks."""
 
@@ -224,10 +229,19 @@ def _checked_lines(task, content):
 
 
 def _translate(config, request):
+    targets = {}
+    try:
+        return _translate_batches(config, request, targets)
+    except StageFailure:
+        raise
+    except Exception:
+        raise StageFailure({"reason": "prepare", "partial": bool(targets)}) from None
+
+
+def _translate_batches(config, request, targets):
     from ModuleFolders.Infrastructure.Cache.CacheItem import TranslationStatus
     from ModuleFolders.Infrastructure.LLMRequester.LLMRequester import LLMRequester
 
-    targets = {}
     config.apikey_index = request["cursor"] % len(config.apikey_list)
     for task in _batches(config, request):
         tokens = task.request_tokens_consume or 0
@@ -239,15 +253,30 @@ def _translate(config, request):
         # The bridge reuses the host requester and checks without that side effect or hidden retries.
         platform = config.get_platform_configuration("translationReq")
         platform["runtime_overrides"].update(retry_count=1, enable_retry_backoff=False)
-        failed, _, content, _, _ = LLMRequester().sent_request(task.messages, task.system_prompt, platform)
-        if failed:
-            raise RuntimeError("Unconfirmed request")
-        if not content:
-            raise Rejected
-        for item, text in zip(task.items, _checked_lines(task, content), strict=True):
-            item.translated_text = text
-            item.translation_status = TranslationStatus.TRANSLATED
-            targets[item.extra["item_id"]] = text
+        for attempt in range(3):
+            evidence = {}
+            platform["_attempt_diagnostic"] = evidence
+            try:
+                failed, _, content, _, _ = LLMRequester().sent_request(
+                    task.messages, task.system_prompt, platform
+                )
+            except Exception:
+                raise StageFailure({"reason": "unconfirmed", "partial": bool(targets)}) from None
+            if not failed:
+                break
+            if evidence.get("reason") != "connect" or attempt == 2:
+                raise StageFailure({"reason": "unconfirmed", **evidence, "partial": bool(targets)})
+            time.sleep(0.5 * 2**attempt)
+        try:
+            if not content:
+                raise Rejected
+            checked = _checked_lines(task, content)
+            for item, text in zip(task.items, checked, strict=True):
+                item.translated_text = text
+                item.translation_status = TranslationStatus.TRANSLATED
+                targets[item.extra["item_id"]] = text
+        except Exception:
+            raise StageFailure({"reason": "decode", "partial": bool(targets)}) from None
     return targets
 
 
@@ -263,10 +292,10 @@ def _run(request):
         try:
             result["targets"] = _translate(config, request)
             result["cursor"] = config.apikey_index
-        except Rejected:
-            return 4, None
+        except StageFailure as exc:
+            return 5, exc.diagnostic
         except Exception:
-            return 5, None
+            return 5, {"reason": "unconfirmed"}
     return 0, result
 
 

@@ -1,0 +1,118 @@
+"""Stateless draft previews. Only a revision-checked save publishes a candidate."""
+
+from base64 import b64encode
+from collections import OrderedDict
+from threading import Lock
+from io import BytesIO
+from pydantic import Field
+from .assets import ingest_asset
+from .errors import DomainError
+from .jobs import exclusive
+from .layers import prepare, lettering_layers, flatten
+from .margins import keep
+from .models import SetScript, Model, PageScript, Revision, Id
+from .planning import stale_pages, validate_positions
+from .rendering import working, _png
+from .review import _validated_script
+from .vision_models import _model
+
+_lock = Lock()
+
+
+class Draft(Model):
+    expected_revision: Revision
+    script: PageScript
+    paper_key: str | None = Field(default=None, max_length=64)
+
+
+class SaveDrawing(SetScript):
+    asset_id: Id
+    clean_plate: Id
+
+
+def _encode(image):
+    return b64encode(_png(image)).decode("ascii")
+
+
+_backgrounds = OrderedDict()
+
+
+def _paper(project, page, items):
+    from .planning import digest
+
+    dims = (page.size.width, page.size.height)
+    geometry = tuple((i.item_id, i.approx_bbox, keep(i, dims)) for i in items)
+    versions = tuple(str(_model(k)) for k in ("ctd", "bubble-seg", "lama"))
+    key = digest([page.source.id, geometry, versions])
+    with _lock:
+        cache_key = (project.root, key)
+        if cache_key not in _backgrounds:
+            with working(project, page.source) as image:
+                paper = prepare(image, items, lambda: None)
+            if page.size.width * page.size.height > 16_000_000:
+                return key, paper
+            _backgrounds[cache_key] = paper
+            if len(_backgrounds) > 2:
+                _backgrounds.popitem(last=False)
+        _backgrounds.move_to_end(cache_key)
+        return key, _backgrounds[cache_key]
+
+
+def _page(project, page_id, body):
+    page = project.page(page_id)
+    if page.revision != body.expected_revision or page.language_stale:
+        raise DomainError("EDIT_CONFLICT", "Reload this page")
+    if body.script.page_id != page.id or body.script.source_sha256 != page.source.content_hash:
+        raise DomainError("SCRIPT_SOURCE_MISMATCH", "Wrong page")
+    validate_positions(body.script.items, page.size)
+    if len({it.item_id for it in body.script.items}) != len(body.script.items):
+        raise DomainError("SCRIPT_DUPLICATE_ITEM", "Duplicate region")
+    return page
+
+
+def preview(project, page_id, body):
+    page = _page(project, page_id, body)
+    items = body.script.items
+    key, paper = _paper(project, page, items)
+    patches = []
+    letters = []
+    if key != body.paper_key:
+        for item in items:
+            if item.item_id in paper.styles:
+                with paper.clean.crop(item.approx_bbox) as patch:
+                    patches.append({"bounds": item.approx_bbox, "image": _encode(patch)})
+    for name, record, tile in lettering_layers(paper, items, "auto", lambda: None):
+        with tile:
+            letters.append({"id": name, **record, "image": _encode(tile)})
+    if project.page(page_id).revision != page.revision:
+        raise DomainError("EDIT_CONFLICT", "Page changed while preparing preview")
+    return {"paper_key": key, "patches": patches, "letters": letters}
+
+
+def save(project, page_id, body):
+    with exclusive(project):
+        page = _page(project, page_id, body)
+        snapshot = project.bootstrap(project.project_id)
+        if snapshot.project.read_only or page_id in stale_pages(snapshot.pages):
+            raise DomainError("EDIT_CONFLICT", "Page is no longer editable")
+        script = _validated_script(page, body)
+        _, paper = _paper(project, page, script.items)
+        plan = {}
+        result, _ = flatten(paper, script.items, "auto", lambda: None, plan)
+        with result:
+            plate = ingest_asset(project, BytesIO(_png(paper.clean)))
+            asset = ingest_asset(project, BytesIO(_png(result)))
+        request = SaveDrawing(**body.model_dump(), asset_id=asset.id, clean_plate=plate.id)
+        receipt = project.edit(page.project_id, request, "compose", page_id)
+        updated = project.page(page_id)
+        if updated.revision != receipt.page_revision:
+            raise DomainError("EDIT_CONFLICT", "Page changed during save")
+        candidate = next(
+            c
+            for c in updated.candidates
+            if c.asset_id == asset.id
+            and c.clean_plate == plate.id
+            and c.script_hash == updated.script_hash
+            and c.script_revision == updated.script_revision
+        )
+        return {"candidate_id": candidate.id, "page_revision": updated.revision, "layout": plan}

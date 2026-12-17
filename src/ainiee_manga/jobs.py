@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import Field
 
 from .errors import DomainError
-from .models import Digest, Id, JobState, JobSummary, Model, Nonempty
+from .models import FailureInfo, Digest, Id, JobState, JobSummary, Model, Nonempty
 from .planning import Transcript
 from .storage import encode, identifier, now
 
@@ -19,6 +19,13 @@ if TYPE_CHECKING:
 
 FINISHED = {"completed", "needs_review"}
 UNRESOLVED = ("submitting", "unknown")
+_REQUESTS = {1: "CANCELLED", 2: "PAUSED", 3: "TERMINATED"}
+
+
+def _check_control(conn, job_id):
+    request = conn.execute("SELECT cancelled FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+    if request:
+        raise DomainError(_REQUESTS[request], "Job interrupted at a checkpoint")
 
 
 class Traditional(Model):
@@ -31,6 +38,10 @@ class Traditional(Model):
 
 
 class Options(Model):
+    region_id: Id | None = Field(default=None, exclude_if=lambda v: v is None)
+    region_revision: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    mark_id: Id | None = Field(default=None, exclude_if=lambda v: v is None)
+    mark_revision: int | None = Field(default=None, exclude_if=lambda v: v is None)
     local_model: Literal["hymt-q4", "hymt-q6", "index-q4", "index-q6"] | None = Field(
         default=None, exclude_if=lambda x: x is None
     )
@@ -61,11 +72,14 @@ class Attempt(Model):
 
 
 class JobDetails(JobSummary):
+    region_text: str | None = Field(default=None, exclude_if=lambda v: v is None)
     options: Options
     results: dict[Id, dict]
     attempts: list[Attempt]
     reports: list[dict]
     cancel_requested: bool
+    pause_requested: bool = False
+    terminate_requested: bool = False
 
 
 class Cancellation(Model):
@@ -74,6 +88,9 @@ class Cancellation(Model):
 
 
 class Job(Model):
+    diagnostic: FailureInfo | None = Field(default=None, exclude_if=lambda v: v is None)
+    devices: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    text_rules: Digest | None = Field(default=None, exclude_if=lambda v: v is None)
     reviewed: Transcript | None = Field(default=None, exclude_if=lambda x: x is None)
     id: Id
     options: Options
@@ -88,6 +105,8 @@ class Job(Model):
 
     def summary(self):
         return {
+            **({"diagnostic": self.diagnostic.model_dump(exclude_none=True)} if self.diagnostic else {}),
+            **({"devices": self.devices} if self.devices else {}),
             "id": self.id,
             "status": self.status,
             "page_id": self.page_id,
@@ -175,6 +194,18 @@ class Journal:
                     (job_id,),
                 )
             ]
+            region_text = None
+            if (
+                job.options.region_id
+                and job.status == "completed"
+                and job.results.get(job.page_id, {}).get("state") == "region"
+            ):
+                row = conn.execute(
+                    "SELECT result FROM attempts WHERE job_id=? AND page_id=? AND stage='translate' AND status='done' ORDER BY seq DESC LIMIT 1",
+                    (job_id, job.page_id),
+                ).fetchone()
+                if row:
+                    region_text = json.loads(row[0])["items"][0]["target_text"]
             cancelled = conn.execute("SELECT cancelled FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
             reports = [
                 json.loads(row[0])
@@ -186,7 +217,10 @@ class Journal:
             "results": job.results,
             "reports": reports,
             "attempts": attempts,
-            "cancel_requested": bool(cancelled),
+            "region_text": region_text,
+            "cancel_requested": cancelled == 1 and job.status == "running",
+            "pause_requested": cancelled == 2 and job.status == "running",
+            "terminate_requested": cancelled == 3 and job.status == "running",
         }
 
     def report(self, job: Job, round_index: int, data: dict):
@@ -276,7 +310,7 @@ class Journal:
 
     def resume(self, job_id: str, *, retry_unknown=False, max_calls=None) -> Job:
         job = self.get(job_id)
-        if job.status in FINISHED:
+        if job.status in FINISHED or job.status == "terminated":
             raise DomainError("JOB_FINISHED", "Start a new job to process a completed volume again")
         if max_calls is not None:
             if max_calls <= job.options.max_calls:
@@ -298,28 +332,38 @@ class Journal:
                 (now(), job.id, *UNRESOLVED),
             )
             conn.execute("UPDATE jobs SET cancelled=0 WHERE id=?", (job.id,))
-            job.status, job.error = "running", None
+            job.status, job.error, job.diagnostic = "running", None, None
             self._save(conn, job)
         return job
 
     def cancel(self, job_id: str):
+        self.control(job_id, "cancel")
+
+    def control(self, job_id: str, action: Literal["cancel", "pause", "terminate"]):
+        request = {"cancel": 1, "pause": 2, "terminate": 3}[action]
         with self.project.connect(write=True) as conn:
             job = self._read(conn, job_id)
+            if action == "terminate" and job.status in {"paused", "cancelled", "failed"}:
+                pending = conn.execute(
+                    "SELECT 1 FROM attempts WHERE job_id=? AND status IN (?,?) LIMIT 1", (job_id, *UNRESOLVED)
+                ).fetchone()
+                if pending:
+                    raise DomainError("OUTCOME_UNKNOWN", "Resolve the outstanding receipt first")
+                job.status, job.error = "terminated", "TERMINATED"
+                self._save(conn, job)
+                return
             if job.status != "running":
                 raise DomainError("JOB_INACTIVE", "This job is not running")
-            conn.execute("UPDATE jobs SET cancelled=1 WHERE id=?", (job_id,))
-            self.project.emit(
-                conn,
-                self.project.project_id,
-                "job.changed",
-                self.project.project_id,
-                {**job.summary(), "cancel_requested": True},
-            )
+            prior = conn.execute("SELECT cancelled FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+            if prior and prior != request and request != 3:
+                raise DomainError("JOB_INACTIVE", "A stop request is already pending")
+            conn.execute("UPDATE jobs SET cancelled=? WHERE id=?", (request, job_id))
+            pid = self.project.project_id
+            self.project.emit(conn, pid, "job.changed", pid, {**job.summary(), action + "_requested": True})
 
     def checkpoint(self, job: Job):
         with self.project.connect() as conn:
-            if conn.execute("SELECT cancelled FROM jobs WHERE id=?", (job.id,)).fetchone()[0]:
-                raise DomainError("CANCELLED", "Job cancelled between stages")
+            _check_control(conn, job.id)
 
     def cached(self, page_id: str, stage: str, fingerprint: str) -> dict | None:
         with self.project.connect() as conn:
@@ -329,6 +373,14 @@ class Journal:
                 (page_id, stage, fingerprint),
             ).fetchone()
         return json.loads(row[0]) if row else None
+
+    def recognized(self, job_id, page_id, fingerprint):
+        with self.project.connect() as conn:
+            row = conn.execute(
+                "SELECT result FROM attempts WHERE job_id=? AND page_id=? AND stage='recognize' AND fingerprint=? AND status='done' ORDER BY seq DESC LIMIT 1",
+                (job_id, page_id, fingerprint),
+            ).fetchone()
+        return Transcript.model_validate_json(row[0]) if row else None
 
     def save_local_ocr(self, job: Job, fingerprint: str, result: dict):
         # Local work has no ambiguous billing window and consumes no provider calls.
@@ -344,8 +396,7 @@ class Journal:
         if job.calls >= job.options.max_calls:
             raise DomainError("BUDGET_EXHAUSTED", "Stage call budget reached")
         with self.project.connect(write=True) as conn:
-            if conn.execute("SELECT cancelled FROM jobs WHERE id=?", (job.id,)).fetchone()[0]:
-                raise DomainError("CANCELLED", "Job cancelled between stages")
+            _check_control(conn, job.id)
             job.calls += 1
             job.stage = stage
             row = conn.execute(

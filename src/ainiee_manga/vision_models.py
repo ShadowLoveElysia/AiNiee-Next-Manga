@@ -6,7 +6,7 @@ import os
 import re
 from functools import lru_cache
 from pathlib import Path
-from threading import RLock
+from threading import RLock, local
 
 from PIL import Image
 
@@ -63,6 +63,42 @@ def _session(path, mtime, gpu):
 
 
 _cpu_only = set()
+_observed = local()
+
+
+def note_device(name, active, fallback=False):
+    label = "CUDA" if "CUDAExecutionProvider" in active else "CPU"
+    if label == "CPU" and fallback:
+        label = "CPU_FALLBACK" if fallback is True else "CPU_UNAVAILABLE"
+    _observed.devices = {**getattr(_observed, "devices", {}), name: label}
+
+
+def device_snapshot():
+    return dict(getattr(_observed, "devices", {}))
+
+
+def reset_devices():
+    _observed.devices = {}
+
+
+def recognition_revision(ocr):
+    from . import hayai
+    from importlib.metadata import version, PackageNotFoundError
+
+    try:
+        package = version("rapidocr-onnxruntime")
+    except PackageNotFoundError:
+        package = None
+    paths = [Path(os.environ["AINIEE_MANGA_REC_MODEL"])] if os.environ.get("AINIEE_MANGA_REC_MODEL") else []
+    if ocr == "hayai":
+        paths.extend(hayai._MODEL.glob("*"))
+        ctd = _model("ctd")
+        if ctd:
+            paths.append(ctd)
+    return [
+        package,
+        [(str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in sorted(paths) if p.is_file()],
+    ]
 
 
 def _infer(path, prepare):
@@ -72,13 +108,20 @@ def _infer(path, prepare):
             gpu = len(providers()) > 1 and path not in _cpu_only
             try:
                 session = _session(path, stamp, gpu)
-                return session.run(None, prepare(session.get_inputs()))
+                outputs = session.run(None, prepare(session.get_inputs()))
+                note_device(
+                    path.name,
+                    session.get_providers(),
+                    True if path in _cpu_only else "unavailable" if gpu else False,
+                )
+                return outputs
             except Exception:
                 if not gpu:
                     raise
                 _cpu_only.add(path)
                 _session.cache_clear()
                 session = _session(path, stamp, False)
+                note_device(path.name, session.get_providers(), True)
                 return session.run(None, prepare(session.get_inputs()))
         except DomainError:
             raise

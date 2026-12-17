@@ -65,6 +65,8 @@ def add_commands(project_command):
     jobs.add_argument("job_id", nargs="?")
     cancel = project_command("cancel", "stop before the next stage")
     cancel.add_argument("job_id")
+    for name in ("pause", "terminate"):
+        project_command(name, "interrupt a job at the next checkpoint").add_argument("job_id")
     skip = project_command("skip-unknown", "leave the unconfirmed page for review without resubmitting")
     skip.add_argument("job_id")
     transcript = project_command(
@@ -136,7 +138,29 @@ def start_run(project, journal, args):
     if local and preview["translation_pages"] and not local_model:
         raise DomainError("CLOUD_DISABLED", "A missing or outdated script requires consent to send text", 403)
     reviewed = None
-    if getattr(args, "reviewed", None):
+    region_id = getattr(args, "region_id", None)
+    if region_id:
+        from .models import check_region, Line
+        from .planning import Transcript
+
+        page = pages[0]
+        if (
+            len(pages) != 1
+            or len(args.reviewed) != 1
+            or page.text_presence == "none_confirmed"
+            or page.language_stale
+        ):
+            raise DomainError("EDIT_CONFLICT", "Refresh this page")
+        if page.script and any(i.item_id == region_id and i.locked for i in page.script.items):
+            raise DomainError("SCRIPT_LOCK_CONFLICT", "Cannot replace locked text")
+        line = args.reviewed[0]
+        check_region(line.approx_bbox, page.size)
+        reviewed = Transcript(
+            page_id=page.id,
+            source_sha256=page.source.content_hash,
+            items=[Line(item_id=region_id, **line.model_dump())],
+        )
+    elif getattr(args, "reviewed", None):
         page = pages[0]
         if len(pages) != 1 or page.script or page.text_presence == "none_confirmed":
             raise DomainError("EDIT_CONFLICT", "Reviewed draft requires an unscripted page")
@@ -168,6 +192,10 @@ def start_run(project, journal, args):
         raise DomainError("HOST_REQUIRED", "Select the trusted AiNiee-Next root for translation", 422)
     options = Options(
         traditional=traditional,
+        region_id=region_id,
+        region_revision=pages[0].revision if region_id else None,
+        mark_id=getattr(args, "mark_id", None),
+        mark_revision=pages[0].revision if getattr(args, "mark_id", None) else None,
         local_only=local,
         local_model=local_model,
         recognition_target=target,
@@ -222,9 +250,9 @@ def execute(project: ProjectStore, args):
     if args.command == "skip-unknown":
         with exclusive(project):
             return journal.skip_unknown(args.job_id).summary()
-    if args.command == "cancel":
-        journal.cancel(args.job_id)
-        return {"id": args.job_id, "cancel_requested": True}
+    if args.command in {"cancel", "pause", "terminate"}:
+        journal.control(args.job_id, args.command)
+        return {"id": args.job_id, args.command + "_requested": True}
     if args.command == "transcript":
         return _transcript(journal, args)
     if args.command == "audit":

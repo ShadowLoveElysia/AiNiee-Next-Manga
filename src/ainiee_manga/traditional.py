@@ -2,14 +2,13 @@
 
 from io import BytesIO
 
-from PIL import Image, ImageChops, ImageFilter, ImageStat
+from PIL import Image, ImageFilter, ImageStat
 
 from . import local_ocr
 from .assets import ingest_asset
 from .errors import DomainError
 from .quality import assess
 from .rendering import _png, _register, working
-from .layout import fit, plan_areas
 from . import vision_models
 
 
@@ -112,49 +111,11 @@ def _repair(tile, original, box, detected=None):
 def compose_page(original, items, direction, checkpoint, *, plan=None):
     if plan is None:
         plan = {}
-    detected = None
-    if vision_models._model("ctd") and original.height <= 2048:
-        _, detected = vision_models.text_regions(original)
-    clean = original.copy()
-    styles = []
-    complex_background = False
-    area = 0
-    for item in items:
-        checkpoint()
-        x, y, r, b = item.approx_bbox
-        area += (r - x) * (b - y)
-        if (
-            min(r - x, b - y) < 9
-            or (r - x) * (b - y) > 8_000_000
-            or area > original.width * original.height * 2
-        ):
-            raise DomainError("TEXT_OVERFLOW", "Adjust text regions")
-        with clean.crop(item.approx_bbox) as tile:
-            ink, em, textured = _repair(tile, original, item.approx_bbox, detected)
-            complex_background |= textured
-            clean.paste(tile, (x, y))
-            styles.append((ink, em, textured))
-    areas = plan_areas(clean, original, items, checkpoint)
-    result = clean.copy()
-    occupied = Image.new("L", original.size)
-    printed = {}
-    for item, (color, em, textured) in zip(items, styles, strict=True):
-        checkpoint()
-        bounds, alpha, record = fit(item, areas.get(item.item_id), direction, em, original.size)
-        x, y, r, b = bounds
-        plan[item.item_id] = record
-        with alpha:
-            if ImageChops.multiply(occupied.crop(bounds), alpha).getbbox():
-                raise DomainError("TEXT_OVERFLOW", "Overlapping translated text")
-            if textured:
-                outline = 255 - color
-                result.paste((outline, outline, outline, 255), bounds, alpha.filter(ImageFilter.MaxFilter(3)))
-            result.paste((color, color, color, 255), bounds, alpha)
-            occupied.paste(255, bounds, alpha)
-            left, top, right, bottom = alpha.getbbox()
-            printed[item.item_id] = (x + left, y + top, x + right, y + bottom)
-        record["printed"] = printed[item.item_id]
-    return clean, result, complex_background, printed
+    from .layers import prepare, flatten
+
+    paper = prepare(original, items, checkpoint)
+    result, printed = flatten(paper, items, direction, checkpoint, plan)
+    return paper.clean, result, any(style[2] for style in paper.styles.values()), printed
 
 
 def _proofread(image, language, printed, check, *, enhanced=False):

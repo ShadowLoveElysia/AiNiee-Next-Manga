@@ -43,6 +43,10 @@ class Capabilities(Model):
     agent: dict[str, Capability]
     can_edit_languages: bool = True
     can_edit_layout: bool = True
+    layered_preview: bool = True
+    job_recovery: bool = True
+    region_editing: bool = True
+    job_control: bool = True
     render_incremental: bool = False
     export_formats: list[str] = Field(default_factory=list)
     export_transports: list[str] = Field(default_factory=list)
@@ -93,6 +97,7 @@ class Project(CreateProject):
 
 
 class Observation(Model):
+    is_mark: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     reading_order: int = Field(strict=True, ge=1)
     approx_bbox: tuple[Revision, Revision, Revision, Revision]
     source_text: Text
@@ -105,6 +110,17 @@ class Line(Observation):
     item_id: Id
 
 
+def check_region(box, size):
+    from .errors import DomainError
+
+    x, y, r, b = box
+    if (
+        not (0 <= x <= r - 9 and r <= size.width and 0 <= y <= b - 9 and b <= size.height)
+        or (r - x) * (b - y) > 8_000_000
+    ):
+        raise DomainError("SCRIPT_INVALID_BBOX", "Invalid page region", 422)
+
+
 class LayoutStyle(Model):
     bounds: tuple[Revision, Revision, Revision, Revision] | None = None
     font_size: int | None = Field(default=None, strict=True, ge=7, le=180)
@@ -113,6 +129,8 @@ class LayoutStyle(Model):
 
 
 class ScriptItem(Line):
+    mark_translated: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+    keep_original: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     layout: LayoutStyle | None = Field(default=None, exclude_if=lambda value: value is None)
     target_text: Text
     locked: bool = Field(default=False, strict=True)
@@ -181,10 +199,21 @@ class StreamReset(Model):
     reason: Literal["CURSOR_MISMATCH", "CURSOR_AHEAD", "CURSOR_INVALID"]
 
 
-JobState = Literal["running", "completed", "needs_review", "cancelled", "paused", "outcome_unknown", "failed"]
+JobState = Literal[
+    "running", "completed", "needs_review", "cancelled", "paused", "outcome_unknown", "failed", "terminated"
+]
+
+
+class FailureInfo(Model):
+    reason: Literal["connect", "read", "rejected", "decode", "unconfirmed", "timeout", "protocol", "prepare"]
+    partial: bool = False
+    http_status: int | None = Field(default=None, ge=400, le=599)
+    request_id: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_.:-]{1,128}$")
 
 
 class JobSummary(Model):
+    diagnostic: FailureInfo | None = Field(default=None, exclude_if=lambda v: v is None)
+    devices: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
     id: Id
     status: JobState
     stage: str
@@ -198,6 +227,7 @@ class JobSummary(Model):
 
 
 class Bootstrap(Model):
+    margin_ids: dict[Id, list[Id]] = Field(default_factory=dict, exclude_if=lambda v: not v)
     project: Project
     pages: list[Page]
     snapshot_cursor: str

@@ -142,7 +142,16 @@ class ProjectStore(EventStore):
             project, _ = self._document(conn)
             if page_id not in project.page_order:
                 raise DomainError("PAGE_NOT_FOUND", "Page not found", 404)
-            return self._previous(conn, project, page_id)
+            from .margins import marked
+
+            previous = self._previous(conn, project, page_id)
+            # Exclude marks from provider context even for scripts saved before the mark flag existed.
+            for script in previous:
+                page = self._page(conn, script.page_id)
+                for item in script.items:
+                    if marked(item, (page.size.width, page.size.height)):
+                        item.is_mark = True
+            return previous
 
     @staticmethod
     def _asset(conn, asset_id: str) -> Asset:
@@ -199,6 +208,25 @@ class ProjectStore(EventStore):
                 )
                 pages.append(item.model_dump())
             return {"remove": [page["id"] for page in pages]}, {"insert": pages}
+        if action == "compose" and page:
+            from .preview import SaveDrawing
+
+            if not isinstance(request, SaveDrawing):
+                raise DomainError("EDIT_UNSUPPORTED", "Expected a local drawing")
+            updated = apply_review(page, request, "script")
+            plate = ProjectStore._asset(conn, request.clean_plate)
+            if plate.project_id != project.id or plate.display_size != page.size:
+                raise DomainError("ASSET_MISMATCH", "Invalid plate")
+            candidate = LocalCandidate(
+                client_edit_id=request.client_edit_id,
+                expected_revision=page.revision,
+                asset_id=request.asset_id,
+                clean_plate=request.clean_plate,
+                script_hash=updated.script_hash,
+                script_revision=updated.script_revision,
+            )
+            after = apply_review(updated, candidate, "candidate", ProjectStore._asset(conn, request.asset_id))
+            return {"page": page.model_dump()}, {"page": after.model_dump()}
         if action in {"script", "candidate", "accept", "text_presence"} and page:
             if isinstance(request, HostScript) or (page.tracks_context and action == "accept"):
                 binding = request.script if isinstance(request, HostScript) else page.script

@@ -86,16 +86,54 @@ def plan_areas(clean, original, items, checkpoint):
             with clean.crop(outer) as paper:
                 inside = _inscribed(mask, (cx - x, cy - outer[1]), outer, paper)
             if inside:
-                areas[key] = (outer, inside)
+                import cv2
+
+                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                outline = []
+                if contours:
+                    curve = max(contours, key=cv2.contourArea)
+                    simplified = cv2.approxPolyDP(curve, max(1, cv2.arcLength(curve, True) * 0.006), True)
+                    outline = [(int(a) + x, int(b) + outer[1]) for a, b in simplified.reshape(-1, 2)[:160]]
+                areas[key] = (outer, inside, outline)
     return areas
 
 
-def fit(item, region, direction, preferred, size):
+def writing_direction(tile):
+    """Read inter-column gutters in the source, before the balloon changes aspect ratio."""
+    import numpy as np
+
+    gray = np.asarray(tile.convert("L"))
+    dark = np.median(gray) < 125
+    ink = gray > 178 if dark else gray < 155
+    if not ink.any() or ink.mean() > 0.48:
+        return "auto"
+    ys, xs = np.where(ink)
+    w, h = 1 + int(xs.max() - xs.min()), 1 + int(ys.max() - ys.min())
+    if h >= w * 1.32:
+        return "vertical"
+    if w >= h * 1.55:
+        return "horizontal"
+
+    def bands(axis):
+        present = ink.any(axis=axis)
+        edges = np.flatnonzero(np.diff(np.r_[False, present, False]))
+        widths = edges[1::2] - edges[::2]
+        return int((widths >= max(5, min(w, h) // 11)).sum())
+
+    cols, rows = bands(0), bands(1)
+    if 1 < cols < rows and h >= w * 0.78:
+        return "vertical"
+    if 1 < rows < cols and w >= h * 0.78:
+        return "horizontal"
+    return "auto"
+
+
+def fit(item, region, direction, preferred, size, hint="auto"):
     x, y, r, b = item.approx_bbox
     original = (x, y, r, b)
     balloon = None
     if region:
-        balloon, safe = region
+        balloon, safe = region[:2]
         if (safe[2] - safe[0]) * (safe[3] - safe[1]) >= 0.85 * (r - x) * (b - y):
             x, y, r, b = safe
     if region and item.block_type == "dialogue":
@@ -110,6 +148,19 @@ def fit(item, region, direction, preferred, size):
         direction = style.direction if style.direction != "auto" else direction
     if not (0 <= x < r <= size[0] and 0 <= y < b <= size[1]):
         raise DomainError("TEXT_OVERFLOW", "Layout is outside the page")
+    if direction == "auto":
+        from unicodedata import east_asian_width
+
+        letters = [c for c in item.target_text if c.isalnum()]
+        cjk = sum(east_asian_width(c) in "WF" for c in letters)
+        if letters and cjk * 2 < len(letters):
+            direction = "horizontal"
+        elif hint != "auto":
+            direction = hint
+        elif original[3] - original[1] >= 1.2 * (original[2] - original[0]):
+            direction = "vertical"
+        else:
+            direction = "horizontal"
     alpha = lettering(
         item.target_text, (r - x, b - y), direction, preferred, spacing=style.spacing if style else 0
     )
@@ -119,6 +170,7 @@ def fit(item, region, direction, preferred, size):
         {
             "detected": original,
             "balloon": balloon,
+            "outline": region[2] if region and len(region) > 2 else [],
             "safe": region[1] if region else original,
             "bounds": (x, y, r, b),
             "size": alpha.info["font_size"],

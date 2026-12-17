@@ -18,7 +18,19 @@ from .export import export_volume
 from .host import HostTranslator
 from .jobs import Journal, Traditional, exclusive
 from .mode_cli import start_run
-from .models import EditResult, Id, ImportPages, JobSummary, Model, Nonempty, Observation
+from .preview import Draft, preview, save
+from .models import (
+    check_region,
+    Revision,
+    SetScript,
+    EditResult,
+    Id,
+    ImportPages,
+    JobSummary,
+    Model,
+    Nonempty,
+    Observation,
+)
 from .pipeline import Pipeline
 from .planning import Transcript, bind_observations
 from .providers import VisionService, require_credentials
@@ -34,16 +46,33 @@ class PreviewRequest(ProjectSnapshot):
     ocr: Literal["rapidocr", "hayai"] = "rapidocr"
 
 
+class RegionOCR(ProjectSnapshot):
+    bounds: tuple[Revision, Revision, Revision, Revision]
+    ocr: Literal["rapidocr", "hayai"]
+
+
 class SubmitJob(ProjectSnapshot):
     vision_service: VisionService | None = Field(default=None, exclude=True)
     allow_images: bool = Field(default=False, strict=True)
     reviewed: list[Observation] | None = Field(default=None, min_length=1, max_length=1000)
     page_id: Id | None = None
-    action: Literal["run", "redraw", "replan"] = "run"
+    action: Literal["run", "redraw", "replan", "mark", "region"] = "run"
+    region_id: Id | None = None
+    mark_id: Id | None = None
     volume_index: int = Field(strict=True, ge=1, le=1000000)
     max_calls: int = Field(strict=True, ge=1, le=100000)
     allow_cloud: bool = Field(strict=True)
     traditional: Traditional | None = None
+
+
+class Recovery(ProjectSnapshot):
+    job_id: Id
+    decision: Literal["retry", "skip", "resume"]
+    traditional: Traditional | None = None
+    allow_cloud: bool = Field(strict=True)
+    allow_images: bool = Field(default=False, strict=True)
+    vision_service: VisionService | None = Field(default=None, exclude=True)
+    max_calls: int | None = Field(default=None, strict=True, ge=1, le=100000)
 
 
 class WebExecution(Model):
@@ -74,35 +103,96 @@ class Download(FileResponse):
             self.folder.cleanup()
 
 
-def _execute(project: ProjectStore, config: WebExecution | None, request: SubmitJob, receipt: Future):
+def _recover(project, journal, config, request):
+    from .planning import digest
+    from .jobs import FINISHED
+    from .providers import vision_service
+
+    snapshot = project.bootstrap(project.project_id)
+    job = journal.get(request.job_id)
+    opts = job.options
+    if (
+        snapshot.project.read_only
+        or snapshot.snapshot_cursor != request.expected_cursor
+        or job.status not in {"paused", "outcome_unknown", "cancelled", "failed"}
+    ):
+        raise DomainError("EDIT_CONFLICT", "Refresh the job before resuming")
+    if request.traditional != opts.traditional or opts.local_only == request.allow_cloud or opts.local_model:
+        raise DomainError("CLOUD_DISABLED", "Resume with the original scope")
+    if not opts.local_only and not config:
+        raise DomainError("HOST_REQUIRED", "Host unavailable")
+    if bool(not opts.traditional or opts.traditional.sends_images) != request.allow_images:
+        raise DomainError("CLOUD_DISABLED", "Confirm the original image scope")
+    if opts.traditional and opts.traditional.sends_images:
+        service = request.vision_service or vision_service(opts.vision_model)
+        service.check()
+        if digest([service.url, service.model]) != opts.recognition_target:
+            raise DomainError("PROVIDER_ENDPOINT_INVALID", "Use the same recognition service")
+    elif request.vision_service:
+        raise DomainError("CLOUD_DISABLED", "Unexpected image service")
+    elif not opts.traditional and (not config or config.vision_model != opts.vision_model):
+        raise DomainError("PROVIDER_ENDPOINT_INVALID", "Use the same vision model")
+    if job.text_rules and not opts.local_only:
+        host = HostTranslator(config.host_root, volume_index=opts.volume_index)
+        if host.describe(snapshot.project) != job.text_rules:
+            raise DomainError("HOST_RULES_CHANGED", "Restore the original translation profile")
+    if (request.decision in {"retry", "skip"}) != (job.status == "outcome_unknown"):
+        raise DomainError("JOB_INACTIVE", "Choose a valid recovery action")
+    if request.max_calls is not None and request.max_calls <= job.options.max_calls:
+        raise DomainError("BUDGET_INVALID", "Increase the limit explicitly")
+    if request.decision == "skip":
+        job = journal.skip_unknown(job.id)
+        if job.status in FINISHED:
+            return job
+    if job.calls >= job.options.max_calls and not request.max_calls:
+        if request.decision == "skip":
+            return job
+        raise DomainError("BUDGET_EXHAUSTED", "Raise the budget before resuming")
+    return journal.resume(job.id, retry_unknown=request.decision == "retry", max_calls=request.max_calls)
+
+
+def _execute(
+    project: ProjectStore, config: WebExecution | None, request: SubmitJob | Recovery, receipt: Future
+):
     try:
         with exclusive(project):
-            args = Namespace(
-                host_root=config.host_root if config else None,
-                vision_model=request.vision_service.model
-                if request.vision_service
-                else config.vision_model
-                if config
-                else None,
-                vision_service=request.vision_service,
-                local_only=not request.allow_cloud,
-                **request.model_dump(exclude={"action", "traditional", "reviewed"}),
-                reviewed=request.reviewed,
-                traditional=request.traditional,
-                redraw=request.action == "redraw",
-                replan=request.action == "replan",
-                mask=None,
-                strip_height=None,
-                accept_passed=False,
-                until="review",
-                retries=1,
-                timeout=180,
-            )
             journal = Journal(project)
-            job = start_run(project, journal, args)
+            if isinstance(request, Recovery):
+                job = _recover(project, journal, config, request)
+                if job.status != "running":
+                    receipt.set_result(job.summary())
+                    return
+                if job.options.traditional and job.options.until == "review":
+                    job.options.until = "translate"
+                    journal.save(job)
+            else:
+                args = Namespace(
+                    host_root=config.host_root if config else None,
+                    vision_model=request.vision_service.model
+                    if request.vision_service
+                    else config.vision_model
+                    if config
+                    else None,
+                    vision_service=request.vision_service,
+                    local_only=not request.allow_cloud,
+                    **request.model_dump(exclude={"action", "traditional", "reviewed"}),
+                    reviewed=request.reviewed,
+                    traditional=request.traditional,
+                    redraw=request.action == "redraw",
+                    replan=request.action == "replan",
+                    mask=None,
+                    strip_height=None,
+                    accept_passed=False,
+                    until="translate" if request.traditional else "review",
+                    retries=0 if request.mark_id or request.region_id else 1,
+                    timeout=180,
+                )
+                job = start_run(project, journal, args)
             receipt.set_result(job.summary())
             try:
-                Pipeline(project, job, args.host_root, args.timeout, service=request.vision_service).execute()
+                Pipeline(
+                    project, job, config.host_root if config else None, 180, service=request.vision_service
+                ).execute()
             except Exception as exc:
                 # Pipeline records stage failures. Constructors can fail before the first checkpoint.
                 if job.status == "running":
@@ -121,6 +211,14 @@ def _execute(project: ProjectStore, config: WebExecution | None, request: Submit
 def desk_router(store: Store, execution: WebExecution | None):
     router = APIRouter(prefix="/v1/projects/{project_id}")
 
+    @router.post("/pages/{page_id}/preview")
+    def preview_layers(project_id: str, page_id: str, body: Draft):
+        return preview(store.project(project_id), page_id, body)
+
+    @router.post("/pages/{page_id}/compose")
+    def commit_layers(project_id: str, page_id: str, body: SetScript):
+        return save(store.project(project_id), page_id, body)
+
     @router.post("/pages:batch", response_model=EditResult, status_code=201)
     def import_pages(project_id: str, body: ImportPages):
         return store.edit(project_id, body, "import_many")
@@ -138,6 +236,32 @@ def desk_router(store: Store, execution: WebExecution | None):
     )
     def download(project_id: str):
         return Download(store.project(project_id))
+
+    @router.post("/pages/{page_id}/region-ocr")
+    def region_ocr(project_id: str, page_id: str, body: RegionOCR):
+        from .hayai import read_crop
+
+        project = store.project(project_id)
+        with exclusive(project):
+            snap = project.bootstrap(project_id)
+            page = project.page(page_id)
+            if snap.snapshot_cursor != body.expected_cursor:
+                raise DomainError("EDIT_CONFLICT", "Refresh this page")
+            check_region(body.bounds, page.size)
+            with working(project, page.source) as source, source.crop(body.bounds) as crop:
+                if body.ocr == "hayai":
+                    text = read_crop(crop).strip()
+                else:
+                    detected = local_ocr.recognize(crop, snap.project.source_language, for_layout=False)
+                    text = "\n".join(i.source_text for i in detected.items)
+            if (
+                project.page(page_id).revision != page.revision
+                or project.metadata().revision != snap.project.revision
+            ):
+                raise DomainError("EDIT_CONFLICT", "Page changed during region recognition")
+            if len(text) > 16384:
+                raise DomainError("OCR_LIMIT", "Region text too long", 422)
+            return {"text": text}
 
     @router.post("/pages/{page_id}/ocr", response_model=Transcript)
     def preview_ocr(project_id: str, page_id: str, body: PreviewRequest):
@@ -167,8 +291,44 @@ def desk_router(store: Store, execution: WebExecution | None):
                 raise DomainError("EDIT_CONFLICT", "The page changed during recognition")
             return bind_observations(page, observed)
 
+    @router.post("/jobs:resume", response_model=JobSummary, status_code=202)
+    def recover(project_id: str, body: Recovery):
+        receipt = Future()
+        Thread(
+            target=_execute, args=(store.project(project_id), execution, body, receipt), daemon=False
+        ).start()
+        return receipt.result()
+
     @router.post("/jobs", response_model=JobSummary, status_code=202)
     def start(project_id: str, body: SubmitJob):
+        if body.action == "region" or body.region_id:
+            if not (
+                body.action == "region"
+                and body.region_id
+                and body.page_id
+                and body.traditional
+                and not body.traditional.sends_images
+                and body.allow_cloud
+                and execution
+                and body.reviewed
+                and len(body.reviewed) == 1
+                and body.max_calls == 1
+                and not body.mark_id
+            ):
+                raise DomainError("OPTIONS_REQUIRED", "Region translation requires one confirmed text", 422)
+        if body.action == "mark" or body.mark_id:
+            if not (
+                body.action == "mark"
+                and body.mark_id
+                and body.page_id
+                and body.traditional
+                and not body.traditional.sends_images
+                and body.allow_cloud
+                and execution
+                and not body.reviewed
+                and body.max_calls == 1
+            ):
+                raise DomainError("OPTIONS_REQUIRED", "Choose exactly one mark for text translation")
         if body.traditional and body.traditional.sends_images:
             if not body.allow_cloud or not body.allow_images or body.reviewed or not body.vision_service:
                 raise DomainError("CLOUD_DISABLED", "Image recognition requires a confirmed provider", 403)
@@ -178,7 +338,7 @@ def desk_router(store: Store, execution: WebExecution | None):
         if not body.traditional and (not execution or not execution.vision_model or not body.allow_cloud):
             raise DomainError("CLOUD_DISABLED", "Cloud execution requires explicit authorization", 403)
         if body.reviewed and not (
-            body.traditional and body.action == "run" and body.page_id and body.allow_cloud
+            body.traditional and body.action in {"run", "region"} and body.page_id and body.allow_cloud
         ):
             raise DomainError(
                 "VALIDATION_ERROR", "Reviewed text requires one authorized traditional page", 422

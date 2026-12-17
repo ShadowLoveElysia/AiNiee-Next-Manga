@@ -50,12 +50,16 @@ def validate_positions(items: Sequence[Observation], size: Size):
 
 def bind_observations(page: Page, observed: VisionPage) -> Transcript:
     """Identity follows source and geometry, never the model's ordinal or list index."""
+    from .margins import marked
+
     validate_positions(observed.items, page.size)
     prior = page.script.items if page.script else []
     known = {(item.source_text, item.approx_bbox): item.item_id for item in prior}
     lines = []
     ids = set()
     for item in sorted(observed.items, key=lambda line: line.reading_order):
+        if marked(item, (page.size.width, page.size.height)):
+            item = item.model_copy(update={"is_mark": True})
         key = (item.source_text, item.approx_bbox)
         item_id = known.get(key) or "line_" + digest([page.id, *key])[:32]
         if item_id in ids:
@@ -131,7 +135,12 @@ def checked_translation(
     items = []
     for line in transcript.items:
         translated = translations[line.item_id]
-        if translated.model_dump(exclude={"target_text", "locked", "layout"}) != line.model_dump():
+        if (
+            translated.model_dump(
+                exclude={"target_text", "locked", "layout", "mark_translated", "keep_original"}
+            )
+            != line.model_dump()
+        ):
             raise DomainError("HOST_SOURCE_CHANGED", "Translation modified the source or geometry", 422)
         protected = locked.get(line.item_id)
         if protected and protected.source_text != line.source_text:

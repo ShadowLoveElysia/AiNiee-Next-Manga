@@ -120,7 +120,14 @@ def _tiles(run: Pipeline, page: Page, original, plan, index, feedback, info):
 
 
 def _render(run: Pipeline, page: Page, original, mask, index, feedback, info) -> Asset:
+    from .margins import keep, protect
+
     project = run.project
+    items = page.script.items
+    active = [it for it in items if not keep(it, original.size)]
+    if not active:
+        return page.source
+    page = page.model_copy(update={"script": page.script.model_copy(update={"items": active})})
     height = run.job.options.strip_height
     with ExitStack() as stack:
         if height and original.height > height:
@@ -132,11 +139,12 @@ def _render(run: Pipeline, page: Page, original, mask, index, feedback, info) ->
         else:
             data = verified_blob(project.root, page.source.working_hash).read_bytes()
             asset = _render_part(run, page, page.script, data, None, index, feedback)
-            if mask is None and asset.display_size == page.size:
+            if mask is None and asset.display_size == page.size and len(active) == len(items):
                 return asset
             result = stack.enter_context(_generated_image(project, asset, original.size, info))
         if mask is not None:
             result = stack.enter_context(compose(original, result, mask))
+        protect(original, result, items)
         return ingest_asset(project, BytesIO(_png(result)))
 
 

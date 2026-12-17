@@ -48,6 +48,9 @@ def _validated_script(page: Page, request: SetScript) -> PageScript:
             or original.source_text != replacement.source_text
             or original.target_text != replacement.target_text
             or original.layout != replacement.layout
+            or original.approx_bbox != replacement.approx_bbox
+            or original.keep_original != replacement.keep_original
+            or original.mark_translated != replacement.mark_translated
         ):
             raise DomainError(
                 "SCRIPT_LOCK_CONFLICT", "Locked text changed or disappeared", details={"item_id": key}

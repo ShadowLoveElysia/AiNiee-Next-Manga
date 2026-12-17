@@ -12,6 +12,7 @@ from PIL import Image
 
 from .errors import DomainError
 from .models import Observation
+from .margins import peripheral
 from .planning import VisionPage
 from .strips import iter_strips, plan_strips
 
@@ -41,6 +42,9 @@ def _detect(tile, regions_only=False):
     try:
         with _LOCK:
             engine = _engine()
+            from .vision_models import note_device
+
+            note_device("RapidOCR", ["CPUExecutionProvider"])
             try:
                 rows, _ = engine(tile, use_cls=False, use_rec=False) if regions_only else engine(tile)
             except Exception as exc:
@@ -53,7 +57,7 @@ def _detect(tile, regions_only=False):
 
 
 def _margin_label(image, box, text):
-    """Ignore isolated folios and headings separated from the artwork by a panel rule."""
+    """Identify isolated folios and headings separated from the artwork by a panel rule."""
     x, y, r, b = box
     w, h = image.size
     if y > h * 0.94 and (r < w * 0.22 or x > w * 0.78) and r - x < w * 0.075 and b - y < h * 0.04:
@@ -137,8 +141,31 @@ def _adjacent_punctuation(image, box):
     # Detectors often stop before a pair of narrow dashes, or after a leading vertical ellipsis.
     x, y, r, b = box
     width = r - x
+    if b - y >= width * 1.15 and width >= 42 and width <= 420 and b < image.height:
+        # A final Japanese/Chinese full stop can sit just below the leftmost column.
+        import numpy as np
+        import cv2
+
+        distance = min(26, image.height - b, max(10, width // 4))
+        with image.crop((x, b, r, b + distance)) as tail:
+            ink = (np.asarray(tail.convert("L")) < 150).astype("uint8")
+        for left, top, cw, ch, area in cv2.connectedComponentsWithStats(ink)[2][1:]:
+            if (
+                top <= min(6, distance // 3)
+                and 2 <= cw <= min(13, width // 4)
+                and 2 <= ch <= 13
+                and area >= 6
+                and left > 1
+                and left + cw < width - 1
+                and top + ch < distance
+                and 0.45 <= cw / ch <= 2
+            ):
+                with image.crop((x + int(left), max(y, b - 24), x + int(left + cw), b)) as prev:
+                    if prev.convert("L").getextrema()[0] < 140:
+                        b += min(distance, int(top + ch) + 2)
+                        break
     if b - y < width * 1.6 or width > 100:
-        return box
+        return x, y, r, b
 
     def continuation(top):
         height = min(round(width * 1.6), y if top else image.height - b)
@@ -215,8 +242,7 @@ def _regions(
             if len(lines) >= 1000:
                 raise DomainError("OCR_LIMIT", "Too many text regions", 422)
             box = (left, top, right, bottom)
-            if not _margin_label(image, box, text):
-                lines.append((box, text))
+            lines.append((box, text))
             if len(text) > 16384:
                 raise DomainError("OCR_LIMIT", "Too many regions or characters on this page", 422)
     return _reading_order(_vertical_groups(lines), language)
@@ -235,7 +261,8 @@ def recognize(
     for box, text in _regions(
         image, language, checkpoint, regions_only=read_crop is not None, detect_blocks=detect_blocks
     ):
-        if for_layout:
+        mark = peripheral(box, image.size, text) or _margin_label(image, box, text)
+        if for_layout and not mark:
             box = _adjacent_punctuation(image, box)
         if read_crop is not None:
             if checkpoint:
@@ -248,12 +275,22 @@ def recognize(
                 x, y, r, b = box
                 crop_box = max(0, x - 6), max(0, y - 6), min(image.width, r + 6), min(image.height, b + 6)
             with image.crop(crop_box) as cropped:
-                text = read_crop(cropped).strip()
+                if mark and not detect_blocks:
+                    # Marginal text never goes to a cloud crop reader.
+                    import numpy as np
+
+                    rows = _detect(np.asarray(cropped.convert("RGB"))[:, :, ::-1].copy())
+                    text = " ".join(row[1] for row in rows).strip()
+                else:
+                    text = read_crop(cropped).strip()
         if not text:
             continue
         if len(text) > 16384:
             raise DomainError("OCR_LIMIT", "Text block too long", 422)
-        if for_layout:
+        mark = mark or peripheral(box, image.size, text)
+        if for_layout and not mark:
             box = _lettering_area(image, box)
-        items.append(Observation(reading_order=len(items) + 1, approx_bbox=box, source_text=text))
+        items.append(
+            Observation(reading_order=len(items) + 1, approx_bbox=box, source_text=text, is_mark=mark)
+        )
     return VisionPage(has_text=bool(items), items=items)
