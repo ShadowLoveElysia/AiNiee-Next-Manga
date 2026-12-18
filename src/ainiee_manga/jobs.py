@@ -22,8 +22,12 @@ UNRESOLVED = ("submitting", "unknown")
 _REQUESTS = {1: "CANCELLED", 2: "PAUSED", 3: "TERMINATED"}
 
 
+def _request(conn, job_id):
+    return conn.execute("SELECT cancelled FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+
+
 def _check_control(conn, job_id):
-    request = conn.execute("SELECT cancelled FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+    request = _request(conn, job_id)
     if request:
         raise DomainError(_REQUESTS[request], "Job interrupted at a checkpoint")
 
@@ -88,6 +92,7 @@ class Cancellation(Model):
 
 
 class Job(Model):
+    page_revisions: dict[Id, int] = Field(default_factory=dict, exclude_if=lambda v: not v)
     diagnostic: FailureInfo | None = Field(default=None, exclude_if=lambda v: v is None)
     devices: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
     text_rules: Digest | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -124,7 +129,11 @@ def summaries(conn) -> list[dict]:
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='jobs'").fetchone():
         return []
     return [
-        json.loads(row[0]) for row in conn.execute("SELECT summary FROM jobs ORDER BY updated DESC LIMIT 50")
+        json.loads(row[0])
+        for row in conn.execute("""SELECT summary FROM (SELECT summary, updated, rowid AS seq FROM jobs
+            ORDER BY CASE WHEN json_extract(summary, '$.status') IN ('running','outcome_unknown') THEN 0
+                          WHEN json_extract(summary, '$.status') = 'paused' THEN 1 ELSE 2 END,
+                     updated DESC, rowid DESC LIMIT 50) ORDER BY updated DESC, seq DESC""")
     ]
 
 
@@ -206,7 +215,7 @@ class Journal:
                 ).fetchone()
                 if row:
                     region_text = json.loads(row[0])["items"][0]["target_text"]
-            cancelled = conn.execute("SELECT cancelled FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+            cancelled = _request(conn, job_id)
             reports = [
                 json.loads(row[0])
                 for row in conn.execute("SELECT body FROM reports WHERE job_id=? ORDER BY rowid", (job_id,))
@@ -220,7 +229,7 @@ class Journal:
             "region_text": region_text,
             "cancel_requested": cancelled == 1 and job.status == "running",
             "pause_requested": cancelled == 2 and job.status == "running",
-            "terminate_requested": cancelled == 3 and job.status == "running",
+            "terminate_requested": cancelled == 3 and job.status in {"running", "outcome_unknown"},
         }
 
     def report(self, job: Job, round_index: int, data: dict):
@@ -260,9 +269,17 @@ class Journal:
 
     def save(self, job: Job):
         with self.project.connect(write=True) as conn:
+            # Serialize finalization with control requests that arrived after the last checkpoint.
+            if job.status not in {"running", "outcome_unknown"}:
+                request = _request(conn, job.id)
+                if request:
+                    job.error = _REQUESTS[request]
+                    job.status = job.error.lower()
             self._save(conn, job)
 
-    def start(self, options: Options, pages: list[str], *, reviewed: Transcript | None = None) -> Job:
+    def start(
+        self, options: Options, pages: list[str], *, reviewed: Transcript | None = None, page_revisions=None
+    ) -> Job:
         self.initialize()
         if not pages:
             raise DomainError("PROJECT_EMPTY", "No pages selected", 422)
@@ -273,6 +290,7 @@ class Journal:
             status="running",
             updated_at=now(),
             reviewed=reviewed,
+            page_revisions=page_revisions or {},
         )
         with self.project.connect(write=True) as conn:
             pending = conn.execute(
@@ -289,8 +307,8 @@ class Journal:
 
     def skip_unknown(self, job_id: str) -> Job:
         """Close an uncertain attempt without submitting a replacement, under the caller's project lock."""
-        job = self.get(job_id)
         with self.project.connect(write=True) as conn:
+            job = self._read(conn, job_id)
             pending = conn.execute(
                 "SELECT page_id FROM attempts WHERE job_id=? AND status IN (?,?)",
                 (job.id, *UNRESOLVED),
@@ -305,18 +323,20 @@ class Journal:
             )
             job.error = None
             job.status = "needs_review" if len(job.results) == len(job.pages) else "paused"
+            if _request(conn, job_id) == 3:
+                job.status, job.error = "terminated", "TERMINATED"
             self._save(conn, job)
         return job
 
     def resume(self, job_id: str, *, retry_unknown=False, max_calls=None) -> Job:
-        job = self.get(job_id)
-        if job.status in FINISHED or job.status == "terminated":
-            raise DomainError("JOB_FINISHED", "Start a new job to process a completed volume again")
-        if max_calls is not None:
-            if max_calls <= job.options.max_calls:
-                raise DomainError("BUDGET_INVALID", "A new call limit must increase the prior limit", 422)
-            job.options = Options.model_validate({**job.options.model_dump(), "max_calls": max_calls})
         with self.project.connect(write=True) as conn:
+            job = self._read(conn, job_id)
+            if job.status in FINISHED or job.status == "terminated" or _request(conn, job_id) == 3:
+                raise DomainError("JOB_FINISHED", "This job cannot be resumed")
+            if max_calls is not None:
+                if max_calls <= job.options.max_calls:
+                    raise DomainError("BUDGET_INVALID", "A new call limit must increase the prior limit", 422)
+                job.options = Options.model_validate({**job.options.model_dump(), "max_calls": max_calls})
             pending = conn.execute(
                 "SELECT job_id FROM attempts WHERE status IN (?,?) LIMIT 1", UNRESOLVED
             ).fetchone()
@@ -354,7 +374,9 @@ class Journal:
                 return
             if job.status != "running":
                 raise DomainError("JOB_INACTIVE", "This job is not running")
-            prior = conn.execute("SELECT cancelled FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
+            prior = _request(conn, job_id)
+            if prior == request:
+                return
             if prior and prior != request and request != 3:
                 raise DomainError("JOB_INACTIVE", "A stop request is already pending")
             conn.execute("UPDATE jobs SET cancelled=? WHERE id=?", (request, job_id))
@@ -393,10 +415,10 @@ class Journal:
             )
 
     def begin(self, job: Job, stage: str, fingerprint: str) -> int:
-        if job.calls >= job.options.max_calls:
-            raise DomainError("BUDGET_EXHAUSTED", "Stage call budget reached")
         with self.project.connect(write=True) as conn:
             _check_control(conn, job.id)
+            if job.calls >= job.options.max_calls:
+                raise DomainError("BUDGET_EXHAUSTED", "Stage call budget reached")
             job.calls += 1
             job.stage = stage
             row = conn.execute(

@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import model_validator, BaseModel, ConfigDict, Field, StringConstraints
 
 MAX_IMPORT_PAGES = 2000
 
@@ -44,6 +44,7 @@ class Capabilities(Model):
     can_edit_languages: bool = True
     can_edit_layout: bool = True
     layered_preview: bool = True
+    precise_layout: bool = True
     job_recovery: bool = True
     region_editing: bool = True
     job_control: bool = True
@@ -110,22 +111,38 @@ class Line(Observation):
     item_id: Id
 
 
-def check_region(box, size):
+def check_region(box, page):
     from .errors import DomainError
+    from .margins import marked
 
+    size = page.size
     x, y, r, b = box
     if (
         not (0 <= x <= r - 9 and r <= size.width and 0 <= y <= b - 9 and b <= size.height)
         or (r - x) * (b - y) > 8_000_000
     ):
         raise DomainError("SCRIPT_INVALID_BBOX", "Invalid page region", 422)
+    for item in page.script.items if page.script else ():
+        left, t, right, bottom = item.approx_bbox
+        if x < right and y < bottom and r > left and b > t:
+            if item.locked or marked(item, (size.width, size.height)):
+                raise DomainError("SCRIPT_LOCK_CONFLICT", "The region overlaps protected text", 409)
 
 
 class LayoutStyle(Model):
     bounds: tuple[Revision, Revision, Revision, Revision] | None = None
     font_size: int | None = Field(default=None, strict=True, ge=7, le=180)
+    font_size_mode: Literal["limit", "fixed"] = Field(
+        default="limit", exclude_if=lambda value: value == "limit"
+    )
     spacing: int = Field(default=0, strict=True, ge=-3, le=40)
     direction: Literal["auto", "horizontal", "vertical"] = "auto"
+
+    @model_validator(mode="after")
+    def validate_size(self):
+        if self.font_size_mode == "fixed" and self.font_size is None:
+            raise ValueError("Fixed lettering requires a size")
+        return self
 
 
 class ScriptItem(Line):

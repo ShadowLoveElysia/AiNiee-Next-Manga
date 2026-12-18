@@ -40,6 +40,7 @@ _REVIEW_ERRORS = {
     "PROVIDER_INPUT_INVALID",
     "CANDIDATE_SIZE_MISMATCH",
     "TEXT_OVERFLOW",
+    "FIXED_SIZE_OVERFLOW",
     "FONT_MISSING",
     "BACKGROUND_COMPLEX",
     "OCR_LIMIT",
@@ -111,6 +112,8 @@ class Pipeline:
                 result = send()
             except DomainError as exc:
                 self.journal.finish(seq, error=exc.code)
+                if exc.code != "OUTCOME_UNKNOWN":
+                    self.journal.checkpoint(self.job)
                 if exc.code.startswith(("HOST_", "OUTCOME_")) and exc.details.get("reason"):
                     self.job.diagnostic = FailureInfo.model_validate(exc.details)
                 if retry >= self.job.options.retries or exc.code not in {"RATE_LIMITED", "MODEL_INVALID"}:
@@ -224,9 +227,8 @@ class Pipeline:
             key,
             lambda: self.host.translate(self.metadata, transcript, [], self.rules).model_dump(),
         )
-        returned = PageScript.model_validate(result)
-        if len(returned.items) != 1 or returned.items[0].item_id != transcript.items[0].item_id:
-            raise DomainError("HOST_ITEMS_INVALID", "Unexpected item")
+        returned = checked_translation(page, transcript, PageScript.model_validate(result), self.rules, [])
+        self.journal.checkpoint(self.job)
         return key, returned.items[0].target_text
 
     def _region(self, page):
@@ -339,6 +341,7 @@ class Pipeline:
             expected_revision=page.revision,
             script=script,
         )
+        self.journal.checkpoint(self.job)
         receipt = self.project.edit(page.project_id, request, "script", page.id)
         updated = self.project.page(page.id)
         if receipt.page_revision != updated.revision:
@@ -369,6 +372,7 @@ class Pipeline:
             if not opts.traditional:
                 self._prepare_host()
             key, transcript = self._recognize(page)
+            self.journal.checkpoint(self.job)
             result.update(transcript=key, items=len(transcript.items))
             if not transcript.items:
                 return {"state": "needs_review", "issues": ["confirm_no_text"]}
@@ -391,12 +395,16 @@ class Pipeline:
                 self.journal.checkpoint(job)
                 if key in job.results:
                     continue
+                page = self.project.page(key)
+                job.page_revisions.setdefault(key, page.revision)
                 job.page_id = key
                 job.stage = "page"
                 self.journal.save(job)
                 result = {}
                 try:
-                    result.update(self._page(self.project.page(key), result))
+                    if job.page_revisions[key] != page.revision:
+                        raise DomainError("EDIT_CONFLICT", "Page edited during the interruption")
+                    result.update(self._page(page, result))
                 except DomainError as exc:
                     if exc.code not in _REVIEW_ERRORS:
                         raise
@@ -405,6 +413,7 @@ class Pipeline:
                         result["diagnostic"] = job.diagnostic.model_dump(exclude_none=True)
                         job.diagnostic = None
                 job.devices.update(device_snapshot())
+                job.page_revisions.pop(key, None)
                 job.results[key] = result
                 self.journal.save(job)
             self.journal.checkpoint(job)

@@ -15,14 +15,14 @@ class Paper:
     areas: dict
 
 
-def prepare(original, items, checkpoint):
-    from .traditional import _repair
+def prepare(original, items, checkpoint, *, plate=None):
+    from .traditional import _ink_style, _repair
 
     active = [item for item in items if not keep(item, original.size)]
     detected = None
-    if active and vision_models._model("ctd") and original.height <= 2048:
+    if plate is None and active and vision_models._model("ctd") and original.height <= 2048:
         _, detected = vision_models.text_regions(original)
-    clean = original.copy()
+    clean = (original if plate is None else plate).copy()
     styles = {}
     area = 0
     for item in active:
@@ -35,17 +35,32 @@ def prepare(original, items, checkpoint):
             or area > original.width * original.height * 2
         ):
             raise DomainError("TEXT_OVERFLOW", "Adjust text regions")
-        with clean.crop(item.approx_bbox) as tile:
+        with (clean if plate is None else original).crop(item.approx_bbox) as tile:
             orientation = writing_direction(tile)
-            ink, em, textured = _repair(tile, original, item.approx_bbox, detected)
-            clean.paste(tile, (x, y))
+            if plate is None:
+                ink, em, textured = _repair(tile, original, item.approx_bbox, detected)
+                clean.paste(tile, (x, y))
+            else:
+                ink, em, solid, _, _ = _ink_style(tile)
+                textured = not solid
             styles[item.item_id] = (ink, em, textured, orientation)
     protect(original, clean, items)
     areas = plan_areas(clean, original, active, checkpoint) if active else {}
     return Paper(clean, styles, areas)
 
 
-def lettering_layers(paper, items, direction, checkpoint):
+def _line_boxes(alpha, x, y, stroke):
+    for line in alpha.info["lines"]:
+        a, b, r, d = line["ink"]
+        yield {
+            **line,
+            "origin": (x + line["origin"][0], y + line["origin"][1]),
+            "ink": (x + a, y + b, x + r, y + d),
+            "bounds": (x + a - stroke, y + b - stroke, x + r + stroke, y + d + stroke),
+        }
+
+
+def lettering_layers(paper, items, direction, checkpoint, *, language=""):
     occupied = Image.new("L", paper.clean.size)
     protected = [item.approx_bbox for item in items if item.item_id not in paper.styles]
     for box in protected:
@@ -57,18 +72,31 @@ def lettering_layers(paper, items, direction, checkpoint):
         if key not in paper.styles:
             continue
         color, em, textured, hint = paper.styles[key]
-        bounds, alpha, record = fit(item, paper.areas.get(key), direction, em, paper.clean.size, hint)
+        region = paper.areas.get(key)
+        bounds, alpha, record = fit(item, region, direction, em, paper.clean.size, hint, language=language)
         total += alpha.width * alpha.height
         if total > paper.clean.width * paper.clean.height * 3:
             raise DomainError("TEXT_OVERFLOW", "Too much overlapping layout area")
         x, y, r, b = bounds
         with alpha:
-            left, top, right, bottom = alpha.getbbox()
-            record["printed"] = (x + left, y + top, x + right, y + bottom)
             mask = alpha.filter(ImageFilter.MaxFilter(3)) if textured else alpha
-            if ImageChops.multiply(occupied.crop(bounds), mask).getbbox():
+            left, top, right, bottom = mask.getbbox()
+            record["printed"] = (x + left, y + top, x + right, y + bottom)
+            record["lines"] = list(_line_boxes(alpha, x, y, int(textured)))
+            if region and len(region) > 3:
+                import numpy as np
+
+                a, t, right_edge, bottom_edge = region[0]
+                l0, t0, r0, b0 = record["printed"]
+                if not (a <= l0 and t <= t0 and r0 <= right_edge and b0 <= bottom_edge):
+                    raise DomainError("TEXT_OVERFLOW", "Lettering extends beyond the balloon", 422)
+                safe = region[3][t0 - t : b0 - t, l0 - a : r0 - a]
+                printed = np.asarray(mask)[top:bottom, left:right]
+                if np.any((printed > 0) & (safe == 0)):
+                    raise DomainError("TEXT_OVERFLOW", "Lettering touches the edge of the balloon", 422)
+            if ImageChops.darker(occupied.crop(bounds), mask).getbbox():
                 raise DomainError("TEXT_OVERFLOW", "Overlapping translated text")
-            occupied.paste(255, bounds, mask)
+            occupied.paste(255, bounds, mask.point([0] + [255] * 255))
             tile = Image.new("RGBA", alpha.size, (color, color, color, 0))
             if textured:
                 outline = 255 - color
@@ -80,10 +108,10 @@ def lettering_layers(paper, items, direction, checkpoint):
             yield key, record, tile
 
 
-def flatten(paper, items, direction, checkpoint, plan):
+def flatten(paper, items, direction, checkpoint, plan, *, language=""):
     result = paper.clean.copy()
     printed = {}
-    for key, record, tile in lettering_layers(paper, items, direction, checkpoint):
+    for key, record, tile in lettering_layers(paper, items, direction, checkpoint, language=language):
         with tile:
             result.alpha_composite(tile, dest=record["bounds"][:2])
         plan[key] = record

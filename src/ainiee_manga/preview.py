@@ -37,18 +37,39 @@ def _encode(image):
 _backgrounds = OrderedDict()
 
 
+def _geometry(items, dims):
+    return tuple((i.item_id, i.approx_bbox, keep(i, dims)) for i in items)
+
+
 def _paper(project, page, items):
     from .planning import digest
 
     dims = (page.size.width, page.size.height)
-    geometry = tuple((i.item_id, i.approx_bbox, keep(i, dims)) for i in items)
+    geometry = _geometry(items, dims)
+    plate_id = None
+    if page.script and _geometry(page.script.items, dims) == geometry:
+        plate_id = next(
+            (
+                c.clean_plate
+                for c in reversed(page.candidates)
+                if c.clean_plate
+                and c.script_hash == page.script_hash
+                and c.script_revision == page.script_revision
+                and c.status != "stale"
+            ),
+            None,
+        )
     versions = tuple(str(_model(k)) for k in ("ctd", "bubble-seg", "lama"))
-    key = digest([page.source.id, geometry, versions])
+    key = digest([page.source.id, geometry, versions, plate_id])
     with _lock:
         cache_key = (project.root, key)
         if cache_key not in _backgrounds:
             with working(project, page.source) as image:
-                paper = prepare(image, items, lambda: None)
+                if plate_id:
+                    with working(project, project.asset(plate_id)) as plate:
+                        paper = prepare(image, items, lambda: None, plate=plate)
+                else:
+                    paper = prepare(image, items, lambda: None)
             if page.size.width * page.size.height > 16_000_000:
                 return key, paper
             _backgrounds[cache_key] = paper
@@ -81,7 +102,9 @@ def preview(project, page_id, body):
             if item.item_id in paper.styles:
                 with paper.clean.crop(item.approx_bbox) as patch:
                     patches.append({"bounds": item.approx_bbox, "image": _encode(patch)})
-    for name, record, tile in lettering_layers(paper, items, "auto", lambda: None):
+    for name, record, tile in lettering_layers(
+        paper, items, "auto", lambda: None, language=project.metadata().target_language
+    ):
         with tile:
             letters.append({"id": name, **record, "image": _encode(tile)})
     if project.page(page_id).revision != page.revision:
@@ -98,7 +121,9 @@ def save(project, page_id, body):
         script = _validated_script(page, body)
         _, paper = _paper(project, page, script.items)
         plan = {}
-        result, _ = flatten(paper, script.items, "auto", lambda: None, plan)
+        result, _ = flatten(
+            paper, script.items, "auto", lambda: None, plan, language=snapshot.project.target_language
+        )
         with result:
             plate = ingest_asset(project, BytesIO(_png(paper.clean)))
             asset = ingest_asset(project, BytesIO(_png(result)))

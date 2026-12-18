@@ -42,7 +42,7 @@ def _screen_tone(original, box):
     return np.concatenate((left, right), axis=1)
 
 
-def _repair(tile, original, box, detected=None):
+def _ink_style(tile):
     # Estimate paper from the perimeter. Only the high-contrast ink mask may be replaced.
     w, h = tile.size
     rim = Image.new("L", tile.size, 255)
@@ -70,9 +70,17 @@ def _repair(tile, original, box, detected=None):
         if not ink_bounds
         else max(9, round(min(ink_bounds[2] - ink_bounds[0], ink_bounds[3] - ink_bounds[1]) * 1.35))
     )
+    if not solid and max(stats.stddev[:3]) > 75:
+        raise DomainError("BACKGROUND_COMPLEX", "Uncertain background")
+    return ink, em, solid, paper, mask
+
+
+def _repair(tile, original, box, detected=None):
+    ink, em, solid, paper, mask = _ink_style(tile)
+    light = ink == 0
     mask = mask.filter(ImageFilter.MaxFilter(5 if solid else 3))
     if solid:
-        tile.paste(paper, (0, 0, w, h), mask)
+        tile.paste(paper, (0, 0, *tile.size), mask)
         return ink, em, False
     try:
         import cv2
@@ -81,8 +89,6 @@ def _repair(tile, original, box, detected=None):
         raise DomainError("BACKGROUND_COMPLEX", "OpenCV is required for textured backgrounds") from exc
     # Threshold before dilation. Halftone dots otherwise join the glyphs into a single component.
     gray = np.array(tile.convert("L"))
-    if max(stats.stddev[:3]) > 75:
-        raise DomainError("BACKGROUND_COMPLEX", "Uncertain background")
     limit = int(np.median(gray))
     ink_mask = (gray < min(145, limit - 65)) if light else (gray > max(110, limit + 65))
     pixels = ink_mask.astype(np.uint8) * 255
@@ -108,13 +114,13 @@ def _repair(tile, original, box, detected=None):
     return ink, em, True
 
 
-def compose_page(original, items, direction, checkpoint, *, plan=None):
+def compose_page(original, items, direction, checkpoint, *, plan=None, language=""):
     if plan is None:
         plan = {}
     from .layers import prepare, flatten
 
     paper = prepare(original, items, checkpoint)
-    result, printed = flatten(paper, items, direction, checkpoint, plan)
+    result, printed = flatten(paper, items, direction, checkpoint, plan, language=language)
     return paper.clean, result, any(style[2] for style in paper.styles.values()), printed
 
 
@@ -177,7 +183,12 @@ def render_traditional(run, page):
     with working(run.project, page.source) as original:
         plan = {}
         clean, result, textured, printed = compose_page(
-            original, page.script.items, job.options.traditional.direction, check, plan=plan
+            original,
+            page.script.items,
+            job.options.traditional.direction,
+            check,
+            plan=plan,
+            language=run.metadata.target_language,
         )
         with clean, result:
             check()

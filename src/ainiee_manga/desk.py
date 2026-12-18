@@ -117,6 +117,16 @@ def _recover(project, journal, config, request):
         or job.status not in {"paused", "outcome_unknown", "cancelled", "failed"}
     ):
         raise DomainError("EDIT_CONFLICT", "Refresh the job before resuming")
+    # A terminated request can be reconciled offline, with no authority to start another stage.
+    if (
+        job.status == "outcome_unknown"
+        and request.decision == "skip"
+        and not request.allow_cloud
+        and not request.allow_images
+        and not request.vision_service
+        and journal.details(job.id)["terminate_requested"]
+    ):
+        return journal.skip_unknown(job.id)
     if request.traditional != opts.traditional or opts.local_only == request.allow_cloud or opts.local_model:
         raise DomainError("CLOUD_DISABLED", "Resume with the original scope")
     if not opts.local_only and not config:
@@ -142,12 +152,11 @@ def _recover(project, journal, config, request):
         raise DomainError("BUDGET_INVALID", "Increase the limit explicitly")
     if request.decision == "skip":
         job = journal.skip_unknown(job.id)
-        if job.status in FINISHED:
+        if job.status in FINISHED or job.status == "terminated":
             return job
-    if job.calls >= job.options.max_calls and not request.max_calls:
-        if request.decision == "skip":
-            return job
-        raise DomainError("BUDGET_EXHAUSTED", "Raise the budget before resuming")
+    # A paused job may finish entirely from receipts. Only a retry needs a new call up front.
+    if request.decision == "retry" and job.calls >= job.options.max_calls and not request.max_calls:
+        raise DomainError("BUDGET_EXHAUSTED", "Raise the budget before retrying")
     return journal.resume(job.id, retry_unknown=request.decision == "retry", max_calls=request.max_calls)
 
 
@@ -162,9 +171,6 @@ def _execute(
                 if job.status != "running":
                     receipt.set_result(job.summary())
                     return
-                if job.options.traditional and job.options.until == "review":
-                    job.options.until = "translate"
-                    journal.save(job)
             else:
                 args = Namespace(
                     host_root=config.host_root if config else None,
@@ -247,7 +253,7 @@ def desk_router(store: Store, execution: WebExecution | None):
             page = project.page(page_id)
             if snap.snapshot_cursor != body.expected_cursor:
                 raise DomainError("EDIT_CONFLICT", "Refresh this page")
-            check_region(body.bounds, page.size)
+            check_region(body.bounds, page)
             with working(project, page.source) as source, source.crop(body.bounds) as crop:
                 if body.ocr == "hayai":
                     text = read_crop(crop).strip()

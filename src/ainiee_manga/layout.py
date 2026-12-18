@@ -54,7 +54,7 @@ def _inscribed(mask, anchor, corners, paper):
             best = ((right - left) * (b - t), box)
     if not best:
         return None
-    return tuple(v + corners[i % 2] for i, v in enumerate(best[1]))
+    return tuple(v + corners[i % 2] for i, v in enumerate(best[1])), safe
 
 
 def plan_areas(clean, original, items, checkpoint):
@@ -94,7 +94,7 @@ def plan_areas(clean, original, items, checkpoint):
                     curve = max(contours, key=cv2.contourArea)
                     simplified = cv2.approxPolyDP(curve, max(1, cv2.arcLength(curve, True) * 0.006), True)
                     outline = [(int(a) + x, int(b) + outer[1]) for a, b in simplified.reshape(-1, 2)[:160]]
-                areas[key] = (outer, inside, outline)
+                areas[key] = (outer, inside[0], outline, inside[1])
     return areas
 
 
@@ -128,13 +128,36 @@ def writing_direction(tile):
     return "auto"
 
 
-def fit(item, region, direction, preferred, size, hint="auto"):
+def _auto_direction(item, hint, language):
+    original = item.approx_bbox
+    from unicodedata import east_asian_width
+
+    letters = [c for c in item.target_text if c.isalnum()]
+    cjk = sum(east_asian_width(c) in "WF" for c in letters)
+    target = language.casefold().replace("_", "-").split("-")[0]
+    if target in {"ko", "korean", "한국어", "韩语", "韓語", "en", "english", "英语", "英語"}:
+        return "horizontal"
+    elif (
+        letters
+        and cjk * 2 < len(letters)
+        and target not in {"ja", "zh", "japanese", "chinese", "traditional chinese", "日本語", "中文"}
+    ):
+        return "horizontal"
+    elif hint != "auto":
+        return hint
+    elif original[3] - original[1] >= 1.2 * (original[2] - original[0]):
+        return "vertical"
+    else:
+        return "horizontal"
+
+
+def fit(item, region, direction, preferred, size, hint="auto", *, language=""):
     x, y, r, b = item.approx_bbox
     original = (x, y, r, b)
     balloon = None
     if region:
         balloon, safe = region[:2]
-        if (safe[2] - safe[0]) * (safe[3] - safe[1]) >= 0.85 * (r - x) * (b - y):
+        if len(region) > 3 or (safe[2] - safe[0]) * (safe[3] - safe[1]) >= 0.85 * (r - x) * (b - y):
             x, y, r, b = safe
     if region and item.block_type == "dialogue":
         # A source block spanning several columns overestimates the original glyph size.
@@ -149,31 +172,61 @@ def fit(item, region, direction, preferred, size, hint="auto"):
     if not (0 <= x < r <= size[0] and 0 <= y < b <= size[1]):
         raise DomainError("TEXT_OVERFLOW", "Layout is outside the page")
     if direction == "auto":
-        from unicodedata import east_asian_width
-
-        letters = [c for c in item.target_text if c.isalnum()]
-        cjk = sum(east_asian_width(c) in "WF" for c in letters)
-        if letters and cjk * 2 < len(letters):
-            direction = "horizontal"
-        elif hint != "auto":
-            direction = hint
-        elif original[3] - original[1] >= 1.2 * (original[2] - original[0]):
-            direction = "vertical"
-        else:
-            direction = "horizontal"
-    alpha = lettering(
-        item.target_text, (r - x, b - y), direction, preferred, spacing=style.spacing if style else 0
+        direction = _auto_direction(item, hint, language)
+    fixed = bool(style and style.font_size_mode == "fixed")
+    manual = bool(style and style.bounds)
+    options = dict(
+        spacing=style.spacing if style else 0, fixed=fixed, language=language, protected=(item.speaker,)
     )
+    bounds = x, y, r, b
+    flow = "manual" if manual else "rectangle"
+    alpha = None
+    has_shape = region and len(region) > 3 and not manual and len(item.target_text) <= 320
+    if has_shape:
+        a, t, right, bottom = balloon
+        inner = (x - a, y - t, r - a, b - t)
+        try:
+            alpha = lettering(
+                item.target_text,
+                (right - a, bottom - t),
+                direction,
+                preferred,
+                contour=(region[3], inner),
+                **options,
+            )
+        except DomainError as exc:
+            if exc.code not in {"TEXT_OVERFLOW", "FIXED_SIZE_OVERFLOW"}:
+                raise
+    if alpha:
+        flow = "contour"
+    if not alpha or alpha.info["font_size"] < (preferred or 180):
+        try:
+            rect = lettering(item.target_text, (r - x, b - y), direction, preferred, **options)
+        except DomainError as exc:
+            if not alpha or exc.code not in {"TEXT_OVERFLOW", "FIXED_SIZE_OVERFLOW"}:
+                raise
+        else:
+            if not alpha or rect.info["font_size"] > alpha.info["font_size"]:
+                alpha = rect
+                flow = "manual" if manual else "rectangle"
+    if flow == "contour":
+        bounds = balloon
     return (
-        (x, y, r, b),
+        bounds,
         alpha,
         {
             "detected": original,
             "balloon": balloon,
             "outline": region[2] if region and len(region) > 2 else [],
             "safe": region[1] if region else original,
-            "bounds": (x, y, r, b),
+            "bounds": bounds,
             "size": alpha.info["font_size"],
             "direction": alpha.info["direction"],
+            "font": alpha.info["font"],
+            "font_hash": alpha.info["font_hash"],
+            "flow": flow,
+            "requested_size": style.font_size if style else None,
+            "size_mode": "fixed" if fixed else "limit" if style and style.font_size else "auto",
+            "fallback": None if flow != "rectangle" else "inscribed" if region else "no_safe_contour",
         },
     )

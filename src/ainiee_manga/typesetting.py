@@ -1,5 +1,6 @@
-"""Fit a complete translation inside its editable rectangle without truncating text."""
+"""Fit complete paragraphs in manual boxes or safe balloon bands."""
 
+import hashlib
 import os
 import re
 from functools import lru_cache
@@ -9,9 +10,8 @@ from unicodedata import east_asian_width
 from PIL import Image, ImageDraw, ImageFont
 
 from .errors import DomainError
+from .linebreak import Paragraph
 
-_CLOSING = frozenset("，。、？！：；…）》」』】”’!?.:;,)]}")
-_OPENING = frozenset("（《「『【“‘([{")
 _VERTICAL = str.maketrans("，。、！？：；（）「」『』…—", "︐︒︑︕︖︓︔︵︶﹁﹂﹃﹄︙︱")
 
 
@@ -40,6 +40,12 @@ def _font(path: Path, size: int):
     return ImageFont.truetype(str(path), size)
 
 
+@lru_cache(maxsize=16)
+def _font_hash(path):
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 @lru_cache(maxsize=8192)
 def _missing(path: Path, char: str) -> bool:
     font = _font(path, 24)
@@ -60,168 +66,230 @@ def _choose(text: str):
     raise DomainError("FONT_MISSING", "No local font covers this text", 422)
 
 
-def _horizontal(text, font, width):
-    lines = []
-    for paragraph in text.split("\n"):
-        line = ""
-        for token in re.findall(r"[a-zA-Z0-9]+(?:['’.-][a-zA-Z0-9]+)*[.,!:;?…—]*|.", paragraph):
-            if not line and token.isspace():
-                continue
-            if font.getlength(token) > width:
-                if font.size > 7 or len(token) < 2:
-                    return None
-                if line.strip():
-                    lines.append(line.rstrip())
-                line = ""
-                for char in token:
-                    if font.getlength(line + char) > width:
-                        if not line:
-                            return None
-                        lines.append(line)
-                        line = ""
-                    line += char
-                continue
-            if font.getlength(line + token) > width:
-                split = len(line)
-                if token in _CLOSING or line[-1:] in _OPENING:
-                    split -= 1
-                if split < 1:
-                    return None
-                lines.append(line[:split].rstrip())
-                line = line[split:] + token.lstrip()
-            else:
-                line += token
-        lines.append(line.rstrip())
-    return lines
+def _bands(mask, inner, vertical, step, gap, count, shift):
+    """Intersect every scanline in a band around the same alignment axis."""
+    import numpy as np
 
-
-def _balanced(lines, font, width):
-    # Move whole words only when both neighbouring lines become more even.
-    for index in range(len(lines) - 1, 0, -1):
-        while " " in lines[index - 1]:
-            prev, last = lines[index - 1].rsplit(" ", 1)
-            merged = last + " " + lines[index]
-            if font.getlength(merged) > width or not prev:
-                break
-            if abs(font.getlength(prev) - font.getlength(merged)) >= abs(
-                font.getlength(lines[index - 1]) - font.getlength(lines[index])
-            ):
-                break
-            lines[index - 1], lines[index] = prev, merged
-    return lines
-
-
-def _runs(text, font, size, width, height, vertical, spacing=0):
-    gap = max(1, (round(size * 0.20) if vertical else size // 8) + spacing)
+    x, y, r, b = inner
     if vertical:
-        glyphs = [font.getbbox(c) for c in set(text) if c != "\n"]
-        advance = max(size, max(max(r - left, b - t) for left, t, r, b in glyphs))
-        count = height // advance
-        if not count:
+        mask = mask.T
+        x, y, r, b = y, x, b, r
+    center = (x + r) // 2
+    top = (y + b - count * (step + gap) + gap) // 2 + shift
+    if top < 1 or top + count * (step + gap) - gap >= len(mask):
+        return []
+    lines = []
+    for i in range(count):
+        pos = top + i * (step + gap)
+        valid = mask[pos - 1 : pos + step + 1].all(axis=0)
+        if not valid[center]:
+            return []
+        a, z = np.flatnonzero(~valid[:center]), np.flatnonzero(~valid[center:])
+        left = int(a[-1]) + 1 if len(a) else 0
+        right = int(z[0]) + center if len(z) else len(valid)
+        half = min(center - left, right - center) - 1
+        if half < 1:
+            return []
+        lines.append((center - half, pos, half * 2))
+    return lines[::-1] if vertical else lines
+
+
+def _break_lines(paragraph, measure, frame, step, gap, size, contour):
+    x, y, w, h = frame
+    vertical = paragraph.vertical
+    if vertical:
+        x, y, w, h = y, x, h, w
+    limit = min(len(paragraph.units) + 1, (h + gap) // (step + gap))
+    if not limit:
+        return None
+    if not contour:
+        result = paragraph.wrap(measure, [w] * limit, emergency=size == 7)
+        if not result:
             return None
-        columns = []
-        for part in text.split("\n"):
-            while part:
-                remaining = (len(part) + count - 1) // count
-                n = (len(part) + remaining - 1) // remaining
-                while (
-                    n > 0
-                    and n < len(part)
-                    and (
-                        part[n] in _CLOSING
-                        or part[n] in "︐︒︑︕︖︓︔︶﹂﹄"
-                        or part[n - 1] in _OPENING
-                        or part[n - 1] in "︵﹁﹃"
-                    )
-                ):
-                    n -= 1
-                if n == 0:
-                    return None
-                columns.append(part[:n])
-                part = part[n:]
-        total = len(columns) * (advance + gap) - gap
-        if total > width:
+        score, rows = result
+        top = y + (h - len(rows) * (step + gap) + gap) // 2
+        bands = [(x, top + i * (step + gap), w) for i in range(len(rows))]
+        return (score, rows, bands[::-1] if vertical else bands)
+    mask, inner = contour
+    best = None
+    minimum = max(1, int(measure(0, len(paragraph.units)) // w))
+    for count in range(minimum, min(limit, minimum + 8) + 1):
+        if best and count >= best[0]:
+            break
+        offset = max(1, size // 4)
+        for shift in (0, -offset, offset):
+            bands = _bands(mask, inner, vertical, step, gap, count, shift)
+            if not bands:
+                continue
+            result = paragraph.wrap(measure, [b[2] for b in bands], exact=True, emergency=size == 7)
+            if result:
+                score, rows = result
+                score += abs(shift) / size
+                if not best or score < best[0]:
+                    best = (score, rows, bands)
+    return best
+
+
+def _vertical_glyph(path, font, unit, chunk, japanese):
+    display = chunk if unit.pair else chunk.translate(_VERTICAL)
+    if display != chunk and any(_missing(path, c) for c in display):
+        display = chunk
+    left, t, r, b = font.getbbox(display)
+    turn = unit.turn or (display in "ー―—…‥" and r - left > 2 * (b - t))
+    punct = display in "、。，︐︒︑" and (japanese or chunk in "、。")
+    return display, font, turn, punct
+
+
+def _metrics(paragraph, path, size, japanese):
+    font = _font(path, size)
+    units, text = paragraph.units, paragraph.text
+    advances = [0]
+    glyphs = []
+    step = size
+    top, bottom = font.getmetrics()[0], 0
+    for unit in units:
+        chunk = text[unit.start : unit.end].replace("\t", " ")
+        if chunk.startswith(("\r", "\n")):
+            glyphs.append(None)
+            advances.append(advances[-1])
+            continue
+        if paragraph.vertical:
+            display, face, rotate, punct = _vertical_glyph(path, font, unit, chunk, japanese)
+            if unit.pair:
+                while face.size > 4 and face.getlength(display) > size:
+                    face = _font(path, face.size - 1)
+            left, t, r, b = face.getbbox(display)
+            glyphs.append((display, face, rotate, punct))
+            step = max(step, b - t if rotate else r - left)
+            length = max(size, r - left if rotate else b - t)
+        else:
+            _, t, _, b = font.getbbox(chunk)
+            if b > t:
+                top, bottom = min(top, t), max(bottom, b)
+            length = font.getlength(chunk)
+        advances.append(advances[-1] + length)
+    if not paragraph.vertical:
+        step = max(size, bottom - top)
+
+    def measure(a, b):
+        return advances[b] - advances[a]
+
+    return step, measure, glyphs, (step - bottom - top) // 2
+
+
+def _draw(paragraph, path, size, bounds, metrics, plan):
+    step, measure, glyphs, baseline = metrics
+    _, rows, bands = plan
+    alpha = Image.new("L", bounds)
+    lines = []
+    units, text = paragraph.units, paragraph.text
+    tallest = max(measure(a, b) for a, b in rows)
+    if paragraph.vertical:
+        center = bands[0][0] + bands[0][2] // 2
+        last = min(y + w - measure(a, b) for (a, b), (y, _, w) in zip(rows, bands, strict=True))
+        start_y = max(min(last, center - tallest // 2), max(y for y, _, _ in bands))
+        if any(start_y + measure(a, b) > y + w for (a, b), (y, _, w) in zip(rows, bands, strict=True)):
             return None
-        return [
-            (
-                c,
-                (width - total) // 2 + (len(columns) - 1 - i) * (advance + gap),
-                (height - len(column) * advance) // 2 + j * advance,
-                advance,
-                advance,
+    for (a, b), (along, cross, space) in zip(rows, bands, strict=True):
+        if a == b:
+            continue
+        start, end = units[a].start, units[b - 1].end
+        if paragraph.vertical:
+            x, y = cross, start_y
+            strip = Image.new("L", (step, int(measure(a, b))))
+            for j in range(a, b):
+                chunk, font, rotate, punct = glyphs[j]
+                left, t, r, bot = font.getbbox(chunk)
+                if r == left or bot == t:
+                    continue
+                glyph = Image.new("L", (r - left, bot - t))
+                ImageDraw.Draw(glyph).text((-left, -t), chunk, fill=255, font=font)
+                if rotate:
+                    glyph = glyph.transpose(Image.Transpose.ROTATE_270)
+                height = int(measure(j, j + 1))
+                dx, dy = (step - glyph.width) // 2, (height - glyph.height) // 2
+                if punct:
+                    dx, dy = max(0, step - glyph.width - size // 10), min(size // 10, height - glyph.height)
+                strip.paste(glyph, (dx, int(measure(a, j)) + dy))
+        else:
+            chunk = text[start:end].replace("\t", " ")
+            font = _font(path, size)
+            left, t, r, bot = font.getbbox(chunk)
+            if r - left > space or t + baseline < 0 or bot + baseline > step:
+                return None
+            x, y = along + (space - r + left) // 2, cross
+            strip = Image.new("L", (r - left, step))
+            ImageDraw.Draw(strip).text((-left, baseline), chunk, fill=255, font=font)
+        if not (0 <= x <= bounds[0] - strip.width and 0 <= y <= bounds[1] - strip.height):
+            return None
+        box = strip.getbbox()
+        if box:
+            alpha.paste(strip, (x, y))
+            lines.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "origin": (x, y),
+                    "ink": (x + box[0], y + box[1], x + box[2], y + box[3]),
+                }
             )
-            for i, column in enumerate(columns)
-            for j, c in enumerate(column)
-        ]
-    lines = _horizontal(text, font, width)
     if not lines:
-        return None
-    if "\n" not in text and " " in text and len(text) <= 320:
-        lines = _balanced(lines, font, width)
-    boxes = [font.getbbox(line) for line in lines]
-    line_height = max(size, max(b - t for _, t, _, b in boxes))
-    total = len(lines) * (line_height + gap) - gap
-    if total > height or any(r - left > width for left, _, r, _ in boxes):
-        return None
-    return [
-        (line, 0, (height - total) // 2 + i * (line_height + gap), width, line_height)
-        for i, line in enumerate(lines)
-    ]
+        raise DomainError("FONT_MISSING", "No visible glyphs", 422)
+    alpha.info.update(
+        font_size=size,
+        direction="vertical" if paragraph.vertical else "horizontal",
+        lines=lines,
+        font=path.name,
+        font_hash=_font_hash(path),
+    )
+    return alpha
 
 
 def lettering(
-    text: str, bounds: tuple[int, int], direction: str, preferred: int | None = None, *, spacing: int = 0
+    text: str,
+    bounds: tuple[int, int],
+    direction: str,
+    preferred: int | None = None,
+    *,
+    spacing: int = 0,
+    fixed=False,
+    language="",
+    protected=(),
+    contour=None,
 ) -> Image.Image:
-    text = text.strip().replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
     w, h = bounds
-    if not text or len(text) > 2048 or min(w, h) < 9 or w * h > 8_000_000:
+    if fixed and not preferred:
+        raise DomainError("FIXED_SIZE_OVERFLOW", "Specify a fixed size", 422)
+    if not text.strip() or len(text) > 2048 or min(w, h) < 9 or w * h > 8_000_000:
         raise DomainError("TEXT_OVERFLOW", "Adjust the text or region", 422)
     vertical = direction == "vertical" or (
         direction == "auto" and h > w * 1.35 and any(east_asian_width(c) in "WF" for c in text)
     )
     path = _choose(text)
-    if vertical:
-        text = "".join(v if not _missing(path, v) else c for c in text for v in [c.translate(_VERTICAL)])
-    inset = max(1, min(w, h) // 24)
-    width, height = w - 2 * inset, h - 2 * inset
-    low, high = 7, min(180, width, height, preferred or 180)
+    japanese = language.casefold() in {"ja", "ja-jp", "japanese", "日本語", "日语", "日語"} or bool(
+        re.search(r"[ぁ-ヿ]", text)
+    )
+    paragraph = Paragraph(text, vertical, protected)
+    inset = 1 if contour else max(1, min(w, h) // 24)
+    frame = (inset, inset, w - 2 * inset, h - 2 * inset)
+    low, high = preferred if fixed else 7, min(180, *frame[2:], preferred or 180)
     best = None
     while low <= high:
-        size = (low + high) // 2
-        font = _font(path, size)
-        runs = _runs(text, font, size, width, height, vertical, spacing)
-        if runs and all(
-            (box := font.getbbox(s))[2] - box[0] <= cw and box[3] - box[1] <= ch for s, _, _, cw, ch in runs
-        ):
-            best = (font, runs)
+        # Most short captions already fit at the requested cap.
+        size = high if best is None and preferred and high == preferred else (low + high) // 2
+        metrics = _metrics(paragraph, path, size, japanese)
+        gap = max(1, (round(size * 0.20) if vertical else size // 8) + spacing)
+        plan = _break_lines(paragraph, metrics[1], frame, metrics[0], gap, size, contour)
+        alpha = _draw(paragraph, path, size, bounds, metrics, plan) if plan else None
+        if alpha:
+            best = alpha
             low = size + 1
         else:
             high = size - 1
     if not best:
-        raise DomainError("TEXT_OVERFLOW", "Translation cannot fit without clipping", 422)
-    font, runs = best
-    alpha = Image.new("L", bounds)
-    draw = ImageDraw.Draw(alpha)
-    for chunk, x, y, cw, ch in runs:
-        left, t, r, b = font.getbbox(chunk)
-        if r - left > cw or b - t > ch:
-            raise DomainError("TEXT_OVERFLOW", "Glyph exceeds region", 422)
-        px, py = inset + x + (cw - r + left) // 2, inset + y + (ch - b + t) // 2
-        if px < 0 or py < 0 or px + r - left > w or py + b - t > h:
-            raise DomainError("TEXT_OVERFLOW", "Glyph would be clipped", 422)
-        if vertical and chunk in "、。，︐︒︑":
-            px = inset + x + cw - (r - left) - max(0, size // 10)
-            py = inset + y + size // 10
-        if vertical and chunk in "ー―—…‥" and r - left > 2 * (b - t):
-            glyph = Image.new("L", (r - left, b - t))
-            ImageDraw.Draw(glyph).text((-left, -t), chunk, fill=255, font=font)
-            rotated = glyph.transpose(Image.Transpose.ROTATE_270)
-            alpha.paste(
-                rotated, (inset + x + (cw - rotated.width) // 2, inset + y + (ch - rotated.height) // 2)
-            )
-        else:
-            draw.text((px - left, py - t), chunk, fill=255, font=font)
-    if not alpha.getbbox():
-        raise DomainError("FONT_MISSING", "No visible glyphs", 422)
-    alpha.info.update(font_size=font.size, direction="vertical" if vertical else "horizontal")
-    return alpha
+        raise DomainError(
+            "FIXED_SIZE_OVERFLOW" if fixed else "TEXT_OVERFLOW",
+            "Translation cannot fit without clipping",
+            422,
+        )
+    return best

@@ -57,7 +57,12 @@ def apply(project, page_id, raw, *, allowed, commit=False):
         if style.bounds is not None:
             raise DomainError("SCRIPT_INVALID_BBOX", "Suggestions cannot expand the editable area")
         current = item.layout or LayoutStyle()
-        merged = current.model_copy(update=style.model_dump(exclude_unset=True, exclude={"bounds"}))
+        changes = style.model_dump(exclude_unset=True, exclude={"bounds"})
+        if "font_size_mode" in style.model_fields_set:
+            changes["font_size_mode"] = style.font_size_mode
+        elif changes.get("font_size", ...) is None:
+            changes["font_size_mode"] = "limit"
+        merged = LayoutStyle.model_validate({**current.model_dump(), **changes})
         items.append(item.model_copy(update={"layout": merged}))
     if not commit:
         return {

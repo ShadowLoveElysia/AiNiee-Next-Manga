@@ -1,6 +1,6 @@
 # AiNiee-Next-Manga
 
-独立 Python 包 `ainiee-manga` 管理可搬迁的漫画工程。0.6 同时支持一键直出和传统翻译。两种方式共享原图、台词、审校历史、候选图与 PNG、CBZ 整卷导出。
+独立 Python 包 `ainiee-manga` 管理可搬迁的漫画工程。0.8 同时支持一键直出和传统翻译。两种方式共享原图、台词、审校历史、候选图与 PNG、CBZ 整卷导出。
 
 ## 从主程序按需下载
 
@@ -22,7 +22,7 @@ uv sync --locked --no-dev
 1. 选中工作目录下已有的工程或创建新卷。选择 PNG、JPEG、WebP，按数字顺序一次加入整卷。CBZ、ZIP 和文件夹可在服务启动前用下文的 CLI 导入。
 2. 框选原图上的文字，录入原译文，调整顺序或锁定台词。保存修改会使原有候选过期。若多个窗口同时编辑同一页，先复制需要保留的草稿再放弃本地修改。
 3. 选择传统翻译可直接在本机排字，滚动或缩放对照，逐页采纳或确认无字。所有页通过后可以下载 CBZ。
-4. 使用一键直出时，按下文配置两个图像服务凭据，联合启动命令再加 `--vision-model 模型名`。在工作台核对卷号、页面范围和阶段调用上限，再明确同意发送内容和产生费用。WebUI 不自动采纳结果，不接受运行路径与密钥。任务进度来自本地持久事件流，断线后从快照游标继续。请求取消会在阶段边界生效。恢复任务及处理未知计费结果请使用下文的 CLI。
+4. 使用一键直出时，按下文配置两个图像服务凭据，联合启动命令再加 `--vision-model 模型名`。在工作台核对卷号、页面范围和阶段调用上限，再明确同意发送内容和产生费用。WebUI 不自动采纳结果，不接受运行路径与密钥。任务进度来自本地持久事件流，断线后从快照游标继续。暂停和终止在安全检查点生效。可在工作台或命令行恢复任务。结果未知时，先核对账单再选择重试或跳过。
 
 ## 快速开始
 
@@ -56,6 +56,10 @@ $first = $volume.pages[0]
 
 `ainiee-manga layout PROJECT PAGE_ID --item ITEM_ID` 仅返回指定台词的几何、字符数与样式。可多次指定 `--item`。用 `--proposal FILE` 预览符合 [建议契约](contracts/layout-proposal.schema.json) 的改动，增加 `--apply` 后提交一次可撤销的修改。拒绝旧修订、已采纳页、锁定条目、坐标扩张和未授权条目。独立 Agent 接入时由宿主提供允许修改的范围。
 
+支持精细排版的扩展可在“排版与字号”中开启“仅调排版”。拖动虚线框只改变译文位置和范围，原文字框和清字底图不变。“恢复自动排版”清除该框的手动排版设置，保留台词和人工换行。已有字号继续作为上限。固定字号放不下时，调整排字区、方向或换行后再保存。旧扩展不显示这些选项，含固定字号的新稿请使用兼容的扩展打开。
+
+传统排版参考 [Koharu 0.123.1](https://github.com/koharu-rs/koharu/tree/5bf92bb705caf2ee2e0c51e7f52d6b13d3bfff6d) 的整段断行、竖排混排和气泡分行思路，使用本地字体测量和现有分割蒙版独立实现。竖排从右向左齐头，短数字和成对问叹号可合占一格。缺少可靠气泡轮廓时退回矩形，保留人工检查和调整入口。
+
 排版设计调研参考了 [Koharu](https://github.com/koharu-rs/koharu) 的文字、气泡与修补分层，[Manga Translator UI](https://github.com/hgmzhn/manga-translator-ui/blob/main/doc/SETTINGS.md) 的排版参数分组，[BallonsTranslator](https://github.com/dmMaze/BallonsTranslator/blob/dev/README_EN.md) 的气泡区域排版与样式编辑，以及 [Saber Translator](https://github.com/MashiroSaber03/Saber-Translator) 的单气泡调整与批量样式应用。以上为交互和流程参考。
 
 - [Comic Text Detector](https://github.com/dmMaze/comic-text-detector) 与 [CTD ONNX 权重](https://huggingface.co/mayocream/comic-text-detector-onnx) 用于补充本地文字定位和约束修补蒙版。
@@ -65,6 +69,14 @@ $first = $volume.pages[0]
 - [ONNX Runtime CUDA](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html) 是可选加速后端。
 
 宿主只发布组件清单。权重及其上游代码各有许可，清单中的标签来自具体模型仓库。自行再分发前需核查权重、代码和运行库的许可与署名要求。
+
+## 0.8 画布编辑与任务控制
+
+- 传统翻译工作台在原图、译图和侧栏共用同一条草稿。拖动或缩放会同步识别框和排字框，坐标为工作图像素。双击原图改原文，双击译图改译文。Enter 结束，Shift+Enter 换行，Esc 撤销本次输入。只在“保存并合成”时登记新候选。
+- 根据 `region_editing` 开启选区工具。工程下的 `POST pages/{page_id}/region-ocr` 只在本机用 Hayai 或 RapidOCR 识别裁片，四边坐标按左、上、右、下排列，右下不含。最小 9 × 9 像素，最多 800 万像素。请避开锁定框和边缘标记。
+- 可只回填原文。确认翻译时通过 `POST jobs` 提交 `action=region`、`region_id`、单条 `reviewed`、`page_id`、`expected_cursor` 和原范围授权，`max_calls=1`。不提交图片和其他气泡。完成后从任务详情读取 `region_text`，工作台核对页修订和原条目后再合并到当前草稿。
+- 根据 `job_control` 显示暂停、终止，使用 `POST jobs/{job_id}:pause`、`POST jobs/{job_id}:terminate` 和 `POST jobs:resume`。命令行对应 `pause PROJECT JOB_ID`、`terminate PROJECT JOB_ID` 和 `resume PROJECT JOB_ID`。恢复沿用原任务、授权范围与预算。已有回执可直接复用，只有新调用才占用额度。
+- 终止不可恢复。保留已完成页面、候选和回执。请求发出后仍可能计费。若终止时结果未知，核账后选择跳过以关闭未决回执，不会重发或处理下一页。请在切换版本前结束运行中的任务，含新任务状态的工程请用 0.8 或更高版本读取。
 
 ## 传统翻译（Mode B）
 
@@ -210,12 +222,14 @@ $review.candidates
 
 - 工作台可根据 `can_edit_languages` 判断是否支持修改翻译方向。通过 `PATCH /v1/projects/{project_id}/languages` 一起提交 `source_language`、`target_language`、`expected_revision` 和 `client_edit_id`。修改仅影响本工程，运行中不可改。旧译稿和锁定台词保留，候选图及已采纳图过期，下一次翻译将重新处理标为 `language_stale` 的页面。可在历史记录中撤销这次修改。
 - 通过 `/v1/health` 与 `/v1/capabilities` 检查版本和能力。工作台通过 `pages:batch` 批量加入已上传资产，使用 `export.cbz` 下载整卷。切片规划、快照与 PNG 目录导出继续从本机 CLI 执行。
-- 工程 bootstrap 的 `tasks` 提供最近 50 条任务摘要。通过 `job.changed` 跟踪进度，使用 `GET /v1/projects/{project_id}/jobs/{job_id}` 查询详情，使用 `POST /v1/projects/{project_id}/jobs/{job_id}:cancel` 请求取消。`POST /v1/projects/{project_id}/jobs` 默认禁用。启用后仍需携带当前快照游标和明确授权，任务参数不允许指定宿主执行路径。
+- 工程 bootstrap 的 `tasks` 提供最多 50 条任务摘要，优先保留运行中、结果未知和暂停的任务。通过 `job.changed` 跟踪进度，使用 `GET /v1/projects/{project_id}/jobs/{job_id}` 查询详情，使用 `POST /v1/projects/{project_id}/jobs/{job_id}:cancel` 请求取消。`POST /v1/projects/{project_id}/jobs` 默认禁用。启用后仍需携带当前快照游标和明确授权，任务参数不允许指定宿主执行路径。
 - HTTP 接口支持分步上传原始字节、添加页面、提交脚本、登记和采纳候选。使用 `client_edit_id` 与 `expected_revision` 提交编辑。单页图像使用资产返回的 `url` 和 `working_url` 获取。
 - 用实例或工程的 `bootstrap` 取得快照与 `snapshot_cursor`，再通过对应事件流的 `Last-Event-ID` 续读。收到 `stream.reset` 时重新获取该流快照。
 - [OpenAPI](contracts/openapi.json) 和 [SSE 事件](contracts/events.schema.json) 由运行时代码生成。宿主只需共享协议，宿主侧保管模型凭据和规则。
 
 ## 开发
+
+下列命令会在本机生成本文引用的 `contracts/` 契约文件。该目录不随源码和 wheel 分发。
 
 ```powershell
 uv sync --locked

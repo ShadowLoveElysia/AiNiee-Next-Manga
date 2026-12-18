@@ -36,6 +36,7 @@ def main():
         },
         "page-script.schema.json": {"$schema": schema, **PageScript.model_json_schema()},
     }
+    (root / "contracts").mkdir(exist_ok=True)
     for filename, data in outputs.items():
         (root / "contracts" / filename).write_text(
             json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n"

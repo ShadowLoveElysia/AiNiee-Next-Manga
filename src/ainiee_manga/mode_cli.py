@@ -154,7 +154,9 @@ def start_run(project, journal, args):
         if page.script and any(i.item_id == region_id and i.locked for i in page.script.items):
             raise DomainError("SCRIPT_LOCK_CONFLICT", "Cannot replace locked text")
         line = args.reviewed[0]
-        check_region(line.approx_bbox, page.size)
+        check_region(line.approx_bbox, page)
+        if line.speaker or line.tone or line.is_mark or line.reading_order != 1:
+            raise DomainError("VALIDATION_ERROR", "Only the selected text may be submitted", 422)
         reviewed = Transcript(
             page_id=page.id,
             source_sha256=page.source.content_hash,
@@ -223,7 +225,12 @@ def start_run(project, journal, args):
         size = pages[0].size
         with read_mask(project, options.mask_id, (size.width, size.height)):
             pass
-    return journal.start(options, [page.id for page in pages], reviewed=reviewed)
+    return journal.start(
+        options,
+        [page.id for page in pages],
+        reviewed=reviewed,
+        page_revisions={page.id: page.revision for page in pages} if options.replan else None,
+    )
 
 
 def _transcript(journal, args):
