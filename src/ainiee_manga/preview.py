@@ -2,10 +2,12 @@
 
 from base64 import b64encode
 from collections import OrderedDict
+from dataclasses import replace
 from threading import Lock
 from io import BytesIO
 from pydantic import Field
 from .assets import ingest_asset
+from .autocheck import PageChecks
 from .errors import DomainError
 from .jobs import exclusive
 from .layers import prepare, lettering_layers, flatten
@@ -20,9 +22,14 @@ _lock = Lock()
 
 
 class Draft(Model):
+    auto_repair: bool = Field(default=False, strict=True)
     expected_revision: Revision
     script: PageScript
     paper_key: str | None = Field(default=None, max_length=64)
+
+
+class ComposeRequest(SetScript):
+    auto_repair: bool = Field(default=False, strict=True, exclude=True)
 
 
 class SaveDrawing(SetScript):
@@ -41,7 +48,7 @@ def _geometry(items, dims):
     return tuple((i.item_id, i.approx_bbox, keep(i, dims)) for i in items)
 
 
-def _paper(project, page, items):
+def _paper(project, page, items, auto_repair=False):
     from .planning import digest
 
     dims = (page.size.width, page.size.height)
@@ -60,7 +67,9 @@ def _paper(project, page, items):
             None,
         )
     versions = tuple(str(_model(k)) for k in (HIGHRES, "ctd", "bubble-seg", "lama"))
-    key = digest([page.source.id, geometry, versions, plate_id])
+    editable = [(it.item_id, it.locked, bool(it.layout)) for it in items] if auto_repair else None
+    key = digest([page.source.id, geometry, versions, plate_id, editable])
+    checks = PageChecks(dims, True, lambda: None) if auto_repair else None
     with _lock:
         cache_key = (project.root, key)
         if cache_key not in _backgrounds:
@@ -68,15 +77,17 @@ def _paper(project, page, items):
                 if plate_id:
                     with working(project, project.asset(plate_id)) as plate:
                         paper = prepare(image, items, lambda: None, plate=plate)
+                elif checks:
+                    paper = prepare(image, items, lambda: None, checks=checks)
                 else:
                     paper = prepare(image, items, lambda: None)
             if page.size.width * page.size.height > 16_000_000:
-                return key, paper
-            _backgrounds[cache_key] = paper
+                return key, replace(paper, checks=checks)
+            _backgrounds[cache_key] = replace(paper, checks=None)
             if len(_backgrounds) > 2:
                 _backgrounds.popitem(last=False)
         _backgrounds.move_to_end(cache_key)
-        return key, _backgrounds[cache_key]
+        return key, replace(_backgrounds[cache_key], checks=checks)
 
 
 def _page(project, page_id, body):
@@ -94,7 +105,7 @@ def _page(project, page_id, body):
 def preview(project, page_id, body):
     page = _page(project, page_id, body)
     items = body.script.items
-    key, paper = _paper(project, page, items)
+    key, paper = _paper(project, page, items, body.auto_repair)
     patches = []
     letters = []
     if key != body.paper_key:
@@ -119,7 +130,7 @@ def save(project, page_id, body):
         if snapshot.project.read_only or page_id in stale_pages(snapshot.pages):
             raise DomainError("EDIT_CONFLICT", "Page is no longer editable")
         script = _validated_script(page, body)
-        _, paper = _paper(project, page, script.items)
+        _, paper = _paper(project, page, script.items, getattr(body, "auto_repair", False))
         plan = {}
         result, _ = flatten(
             paper, script.items, "auto", lambda: None, plan, language=snapshot.project.target_language

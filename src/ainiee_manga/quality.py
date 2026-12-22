@@ -199,6 +199,7 @@ def _check_text(
     item_issues: dict,
     issues: list[str],
     printed: dict[str, Box] | None,
+    recheck=None,
 ):
     if observed is None:
         issues.append("ocr_unavailable")
@@ -207,15 +208,24 @@ def _check_text(
         [printed[item.item_id] if printed is not None else item.approx_bbox for item in script.items],
         [item.approx_bbox for item in observed.items],
     )
+    recovered = 0
     for index, error in errors.items():
-        item_issues[script.items[index].item_id].append(error)
+        item = script.items[index]
+        if error == "missing_text" and recheck and recheck(item, None):
+            recovered += 1
+        else:
+            item_issues[item.item_id].append(error)
     for index, hit in matches.items():
         item = script.items[index]
-        item_issues[item.item_id].extend(_text_issues(item, observed.items[hit].source_text))
+        seen = observed.items[hit].source_text
+        differences = _text_issues(item, seen)
+        if differences and recheck and recheck(item, seen):
+            continue
+        item_issues[item.item_id].extend(differences)
     unexpected = len(observed.items) - len(matches)
     if unexpected:
         issues.append("unexpected_text")
-    return len(matches), unexpected
+    return len(matches) + recovered, unexpected
 
 
 def assess(
@@ -226,6 +236,7 @@ def assess(
     mask: Image.Image | None = None,
     *,
     printed: dict[str, Box] | None = None,
+    recheck=None,
 ) -> QAReport:
     """Check the final composed image and an independent transcription of that exact image."""
     from .margins import keep
@@ -277,7 +288,7 @@ def assess(
             issues.append("invalid_text_location")
             observed = None
     # The shorter translation can occupy a fraction of the original box. Pixel checks still use the source.
-    matched, unexpected = _check_text(script, observed, per_item, issues, printed)
+    matched, unexpected = _check_text(script, observed, per_item, issues, printed, recheck)
     per_item = {key: values for key, values in per_item.items() if values}
     issues.extend(dict.fromkeys(code for values in per_item.values() for code in values))
     return QAReport(

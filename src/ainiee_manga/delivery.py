@@ -30,6 +30,19 @@ def _choose(page, result, reports, stale):
     issues = result.get("issues", [])
     if stale or page.language_stale:
         return page.source.id, "original", ["stale"], None
+    if (
+        result.get("state") == "auto_blank"
+        and page.script is None
+        and page.revision == result.get("page_revision")
+    ):
+        return page.source.id, "blank", [], None
+    if result.get("state") == "preserved" and page.script and result.get("script_hash") == page.script_hash:
+        from .margins import keep
+
+        if all(keep(it, (page.size.width, page.size.height)) for it in page.script.items):
+            return page.source.id, "preserved", [], None
+    if result.get("blocked"):
+        return page.source.id, "original", issues or ["unverified"], None
     # Only consider candidates tied to this job. The last render attempt may have produced no image.
     choices = {c.id: c for c in page.candidates if c.status != "stale" and _matches_script(page, c)}
     for record in [result, *reversed(reports)]:
@@ -57,9 +70,27 @@ def report_for(project, job_id):
     stale = stale_pages(snapshot.pages)
     rows, assets = [], {}
     for number, page in enumerate(snapshot.pages, 1):
-        asset, state, issues, candidate = _choose(
-            page, job.results.get(page.id, {}), reports.get(page.id, []), page.id in stale
+        result = job.results.get(page.id, {})
+        history = reports.get(page.id, [])
+        asset, state, issues, candidate = _choose(page, result, history, page.id in stale)
+        checked = next(
+            (
+                entry
+                for entry in reversed(history)
+                if entry.get("candidate_id") == (candidate or result.get("candidate_id"))
+                and entry.get("script_hash") == page.script_hash
+                and page.id not in stale
+                and not page.language_stale
+            ),
+            {},
         )
+        suspects = checked.get("item_issues", {}) if state in {"original", "warning"} else {}
+        if (
+            result.get("item_id")
+            and page.script
+            and any(it.item_id == result["item_id"] for it in page.script.items)
+        ):
+            suspects = {result["item_id"]: issues}
         assets[page.id] = asset
         filename = names.get(page.id)
         if not isinstance(filename, str):
@@ -72,6 +103,10 @@ def report_for(project, job_id):
                 state=state,
                 issues=issues,
                 candidate_id=candidate,
+                inspection_id=checked.get("candidate_id") if checked else None,
+                item_issues=suspects,
+                repairs=checked.get("repairs", {}),
+                recovered=result.get("recovered", 0),
             )
         )
     warnings = sum(row["state"] == "warning" for row in rows)
@@ -86,6 +121,7 @@ def report_for(project, job_id):
             pages=rows,
             warnings=warnings,
             originals=missing,
+            repaired_items=sum(len(row["repairs"]) + row["recovered"] for row in rows),
             status="completed_with_issues" if warnings or missing else "completed",
         ),
     )
@@ -102,7 +138,7 @@ def deliver(project, job_id, destination: Path):
             "<style>body{font:16px/1.6 system-ui;margin:4vw;max-width:1080px}td,th{padding:8px 20px;"
             "text-align:left;border-bottom:1px solid #ccc}th{background:#e7f2ed}</style>",
             f"<h1>{escape(snapshot.project.name)}</h1>",
-            f"<p>共 {len(snapshot.pages)} 页，建议精修 {report['warnings']} 页，保留原图 {report['originals']} 页。</p>",
+            f"<p>共 {len(snapshot.pages)} 页，建议精修 {report['warnings']} 页，原图占位 {report['originals']} 页，自动处理 {report['repaired_items']} 处。</p>",
             "<p>在 GUI / WebUI 打开对应工程，按下表页码定位并精修。</p>",
             "<table><tr><th>页码</th><th>原始文件</th><th>处理</th><th>问题</th></tr>",
         ]

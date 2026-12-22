@@ -44,6 +44,7 @@ class Capabilities(Model):
     can_edit_languages: bool = True
     can_edit_layout: bool = True
     layered_preview: bool = True
+    unattended: bool = True
     precise_layout: bool = True
     job_recovery: bool = True
     region_editing: bool = True
@@ -229,6 +230,8 @@ class FailureInfo(Model):
 
 
 class JobSummary(Model):
+    delivery_error: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    workflow: Literal["smart", "auto"] | None = Field(default=None, exclude_if=lambda v: v is None)
     diagnostic: FailureInfo | None = Field(default=None, exclude_if=lambda v: v is None)
     devices: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
     id: Id

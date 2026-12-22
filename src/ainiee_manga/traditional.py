@@ -75,27 +75,42 @@ def _ink_style(tile):
     return ink, em, solid, paper, mask
 
 
-def _repair(tile, original, box, detected=None, *, support=None, checkpoint=lambda: None, panel=None):
-    removal = repair.plan(tile, original, box, detected, support=support)
+def _repair(
+    tile,
+    original,
+    box,
+    detected=None,
+    *,
+    support=None,
+    checkpoint=lambda: None,
+    panel=None,
+    checks=None,
+    item=None,
+):
+    try:
+        removal = repair.plan(tile, original, box, detected, support=support)
+    except DomainError as exc:
+        if item:
+            exc.details.setdefault("item_id", item.item_id)
+        raise
+    if checks:
+        checks.clean_edges(item, tile, removal, support)
     repair.apply(tile, original, box, removal, checkpoint, panel=panel)
     return removal.ink, removal.em, removal.mode != "solid", removal.mask
 
 
-def compose_page(original, items, direction, checkpoint, *, plan=None, language=""):
+def compose_page(original, items, direction, checkpoint, *, plan=None, language="", checks=None):
     if plan is None:
         plan = {}
     from .layers import prepare, flatten
 
-    paper = prepare(original, items, checkpoint)
+    paper = prepare(original, items, checkpoint, checks=checks)
     result, printed = flatten(paper, items, direction, checkpoint, plan, language=language)
     return paper.clean, result, any(style[2] for style in paper.styles.values()), printed
 
 
 def _proofread(image, language, printed, check, *, enhanced=False):
     """Pair wrapped lines geometrically, without consulting the target strings."""
-    from .models import Observation
-    from .planning import VisionPage
-
     from .hayai import read_crop
 
     observed = local_ocr.recognize(
@@ -106,6 +121,13 @@ def _proofread(image, language, printed, check, *, enhanced=False):
         read_crop=read_crop if enhanced else None,
         detect_blocks=enhanced,
     )
+    return _group_observations(observed, printed)
+
+
+def _group_observations(observed, printed):
+    from .models import Observation
+    from .planning import VisionPage
+
     groups = {}
     items = []
     for line in observed.items:
@@ -139,8 +161,93 @@ def _proofread(image, language, printed, check, *, enhanced=False):
     return VisionPage(has_text=bool(items), items=items)
 
 
-def render_traditional(run, page):
+def _inspect_render(original, result, page, plan, printed, checks, language, enhanced, conflicts, run):
+    import re
+    from .autocheck import OCR_ERRORS, matches_layout
+
+    def recheck(item, seen):
+        if item.locked or (seen == item.source_text and seen != item.target_text):
+            return False
+        if matches_layout(item, plan[item.item_id], seen):
+            return True
+        if not checks.enabled:
+            return False
+        if seen is not None and re.findall(r"\d+", seen) != re.findall(r"\d+", item.target_text):
+            return False
+        try:
+            verified = checks.recheck(result, item, plan[item.item_id], enhanced)
+        except DomainError as exc:
+            if exc.code not in OCR_ERRORS:
+                raise
+            return False
+        if verified:
+            checks.repairs[item.item_id].append("readback")
+        return verified
+
+    observed = None
+    if local_ocr.available():
+        try:
+            observed = _proofread(result, language, printed, checks.checkpoint, enhanced=enhanced)
+        except DomainError as exc:
+            if exc.code not in OCR_ERRORS:
+                raise
+    if checks.allowed.getextrema() != (0, 255):
+        raise DomainError("BACKGROUND_COMPLEX", "Insufficient isolated lettering area")
+    report = assess(original, result, page.script, observed, checks.allowed, printed=printed, recheck=recheck)
+    if run.job.options.traditional.visual_check:
+        report = _visual_review(run, page, original, result, printed, checks, report, language)
+    for key, record in plan.items():
+        if record["size"] < 10:
+            checks.issues[key].append("small_type")
+        if key in conflicts:
+            checks.issues[key].append("inconsistent_translation")
+    for key, reasons in checks.issues.items():
+        report.item_issues.setdefault(key, []).extend(reasons)
+        report.issues.extend(code for code in reasons if code not in report.issues)
+    report.passed = not report.issues
+    return report
+
+
+def _visual_review(run, page, original, result, printed, checks, local, language):
+    from hashlib import sha256
+    from .autocheck import BLOCKING
+    from .planning import digest, VisionPage
+
+    if local.passed or BLOCKING.intersection(local.issues) or not run.provider:
+        return local
+    data = _png(result)
+    fingerprint = digest(
+        ["visual-check", run.job.options.recognition_target, sha256(data).hexdigest(), language]
+    )
+    try:
+        observed = VisionPage.model_validate(
+            run.call(
+                "proofread",
+                fingerprint,
+                lambda: run.provider.recognize(data, page.size, language).model_dump(),
+            )
+        )
+    except DomainError as exc:
+        if exc.code != "MODEL_INVALID":
+            raise
+        return local
+    remote = assess(
+        original, result, page.script, _group_observations(observed, printed), checks.allowed, printed=printed
+    )
+    if remote.passed and not set(local.issues).intersection(
+        {"unexpected_text", "ambiguous_text", "text_mismatch", "missing_glyphs"}
+    ):
+        return remote
+    return local
+
+
+def render_traditional(run, page, conflicts=()):
+    from .autocheck import BLOCKING, PageChecks
+    from .margins import keep
+
     journal, job = run.journal, run.job
+    mode = job.options.traditional
+    language = run.metadata.target_language
 
     def check():
         journal.checkpoint(job)
@@ -148,43 +255,28 @@ def render_traditional(run, page):
     job.stage = "typeset"
     journal.save(job)
     with working(run.project, page.source) as original:
+        if all(keep(it, original.size) for it in page.script.items):
+            return {"state": "preserved", "script_hash": page.script_hash}
         plan = {}
+        checks = PageChecks(original.size, mode.auto_repair, check)
+        for item_id in job.source_checks.get(page.id, {}).get("shortened", []):
+            checks.repairs[item_id].append("shorten")
         clean, result, textured, printed = compose_page(
-            original,
-            page.script.items,
-            job.options.traditional.direction,
-            check,
-            plan=plan,
-            language=run.metadata.target_language,
+            original, page.script.items, mode.direction, check, plan=plan, language=language, checks=checks
         )
         with clean, result:
+            check()
+            job.stage = "proofread"
+            journal.save(job)
+            report = _inspect_render(
+                original, result, page, plan, printed, checks, language, mode.ocr == "hayai", conflicts, run
+            )
             check()
             plate = ingest_asset(run.project, BytesIO(_png(clean)))
             asset = ingest_asset(run.project, BytesIO(_png(result)))
             check()
             _, candidate = _register(run, page, asset, clean_plate=plate.id)
-            job.stage = "proofread"
-            journal.save(job)
-            observed = None
-            if local_ocr.available():
-                try:
-                    observed = _proofread(
-                        result,
-                        run.metadata.target_language,
-                        printed,
-                        check,
-                        enhanced=job.options.traditional.ocr == "hayai",
-                    )
-                except DomainError as exc:
-                    if exc.code not in {"OCR_MISSING", "OCR_LIMIT", "OCR_FAILED"}:
-                        raise
-            report = assess(original, result, page.script, observed, printed=printed)
-            if any(record["size"] < 10 for record in plan.values()):
-                report.issues.append("small_type")
-                report.passed = False
-            if textured:
-                report.issues.append("textured_background")
-                report.passed = False
+            blocked = bool(BLOCKING.intersection(report.issues))
             journal.report(
                 job,
                 1,
@@ -192,12 +284,16 @@ def render_traditional(run, page):
                     "candidate_id": candidate.id,
                     "script_hash": page.script_hash,
                     "layout": plan,
+                    "textured": textured,
+                    "repair_attempts": dict(checks.attempts),
+                    "repairs": dict(checks.repairs),
                     **report.model_dump(),
                 },
             )
             return {
-                "state": "needs_review",
+                "state": "automatic" if report.passed and mode.workflow != "manual" else "needs_review",
                 "candidate_id": candidate.id,
                 "issues": report.issues,
                 "qa_passed": report.passed,
+                "blocked": blocked,
             }

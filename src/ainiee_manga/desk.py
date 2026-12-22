@@ -4,6 +4,7 @@ import logging
 import tempfile
 from argparse import Namespace
 from concurrent.futures import Future
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Thread
 from typing import Literal
@@ -14,16 +15,16 @@ from pydantic import Field
 
 from . import information, local_ocr
 from .errors import DomainError
-from .export import export_volume
+from .export import export_volume, _pages, _write_cbz
+from .delivery import deliver, report_for
 from .host import HostTranslator
-from .jobs import Journal, Traditional, exclusive
+from .jobs import FINISHED, Journal, Traditional, exclusive
 from .local_stages import ProjectSnapshot, local_router
 from .mode_cli import start_run
-from .preview import Draft, preview, save
+from .preview import ComposeRequest, Draft, preview, save
 from .models import (
     check_region,
     Revision,
-    SetScript,
     EditResult,
     Id,
     ImportPages,
@@ -48,7 +49,12 @@ class RegionOCR(ProjectSnapshot):
     ocr: Literal["rapidocr", "hayai"]
 
 
+class QueuedVolume(ProjectSnapshot):
+    project_id: Id
+
+
 class SubmitJob(ProjectSnapshot):
+    queue: list[QueuedVolume] = Field(default_factory=list, max_length=19)
     vision_service: VisionService | None = Field(default=None, exclude=True)
     allow_images: bool = Field(default=False, strict=True)
     reviewed: list[Observation] | None = Field(default=None, min_length=1, max_length=1000)
@@ -83,11 +89,15 @@ class WebExecution(Model):
 
 
 class Download(FileResponse):
-    def __init__(self, project: ProjectStore):
+    def __init__(self, project: ProjectStore, job_id: str | None = None):
         self.folder = tempfile.TemporaryDirectory(prefix="ainiee-export-")
         try:
             path = Path(self.folder.name) / "volume.cbz"
-            export_volume(project, path)
+            if job_id:
+                snapshot, assets, _ = report_for(project, job_id)
+                _write_cbz(path, _pages(project, snapshot, selected=assets))
+            else:
+                export_volume(project, path)
             super().__init__(path, media_type="application/vnd.comicbook+zip", filename=path.name)
         except BaseException:
             self.folder.cleanup()
@@ -102,11 +112,10 @@ class Download(FileResponse):
 
 def _recover(project, journal, config, request):
     from .planning import digest
-    from .jobs import FINISHED
     from .providers import vision_service
 
     snapshot = project.bootstrap(project.project_id)
-    job = journal.get(request.job_id)
+    job = journal.interrupted(journal.get(request.job_id))
     opts = job.options
     if (
         snapshot.project.read_only
@@ -157,70 +166,140 @@ def _recover(project, journal, config, request):
     return journal.resume(job.id, retry_unknown=request.decision == "retry", max_calls=request.max_calls)
 
 
-def _execute(
-    project: ProjectStore, config: WebExecution | None, request: SubmitJob | Recovery, receipt: Future
-):
+def _start(project, journal, config, request):
+    if isinstance(request, Recovery):
+        return _recover(project, journal, config, request)
+    mode = request.traditional
+    args = Namespace(
+        host_root=config.host_root if config else None,
+        vision_model=request.vision_service.model
+        if request.vision_service
+        else config.vision_model
+        if config
+        else None,
+        vision_service=request.vision_service,
+        local_only=not request.allow_cloud,
+        **request.model_dump(exclude={"action", "traditional", "reviewed", "queue"}),
+        reviewed=request.reviewed,
+        traditional=mode,
+        redraw=request.action == "redraw",
+        replan=request.action == "replan",
+        mask=None,
+        strip_height=None,
+        accept_passed=False,
+        until="translate" if mode and mode.workflow == "manual" else "review",
+        retries=0 if request.mark_id or request.region_id else 1,
+        timeout=180,
+    )
+    return start_run(project, journal, args)
+
+
+def _publish(project, job, journal):
+    mode = job.options.traditional
+    if job.status not in FINISHED or not mode or mode.workflow == "manual":
+        return
     try:
-        with exclusive(project):
-            journal = Journal(project)
-            if isinstance(request, Recovery):
-                job = _recover(project, journal, config, request)
-                if job.status != "running":
-                    receipt.set_result(job.summary())
-                    return
-            else:
-                args = Namespace(
-                    host_root=config.host_root if config else None,
-                    vision_model=request.vision_service.model
-                    if request.vision_service
-                    else config.vision_model
-                    if config
-                    else None,
-                    vision_service=request.vision_service,
-                    local_only=not request.allow_cloud,
-                    **request.model_dump(exclude={"action", "traditional", "reviewed"}),
-                    reviewed=request.reviewed,
-                    traditional=request.traditional,
-                    redraw=request.action == "redraw",
-                    replan=request.action == "replan",
-                    mask=None,
-                    strip_height=None,
-                    accept_passed=False,
-                    until="translate" if request.traditional else "review",
-                    retries=0 if request.mark_id or request.region_id else 1,
-                    timeout=180,
-                )
-                job = start_run(project, journal, args)
-            receipt.set_result(job.summary())
-            try:
-                Pipeline(
-                    project, job, config.host_root if config else None, 180, service=request.vision_service
-                ).execute()
-            except Exception as exc:
-                # Pipeline records stage failures. Constructors can fail before the first checkpoint.
-                if job.status == "running":
-                    job.status = "failed"
-                    job.error = exc.code if isinstance(exc, DomainError) else "PIPELINE_ERROR"
+        # The project only receives a new directory. Downloads are rebuilt from
+        # verified assets, never served from a user-editable archive path.
+        deliver(project, job.id, project.root / "exports" / job.id)
+    except (OSError, ValueError, DomainError) as exc:
+        job.delivery_error = exc.code if isinstance(exc, DomainError) else "DELIVERY_FAILED"
+        journal.save(job)
+
+
+def _execute(
+    project: ProjectStore,
+    config: WebExecution | None,
+    request: SubmitJob | Recovery,
+    receipt: Future,
+    others=(),
+):
+    pending = []
+    with ExitStack() as stack:
+        try:
+            for current, body in [(project, request), *others]:
+                stack.enter_context(exclusive(current))
+                if others:
+                    snapshot = current.bootstrap(current.project_id)
+                    if (
+                        snapshot.project.read_only
+                        or not snapshot.pages
+                        or snapshot.snapshot_cursor != body.expected_cursor
+                    ):
+                        raise DomainError("EDIT_CONFLICT", "Refresh the queued volumes")
+                    if any(j.status in {"running", "outcome_unknown"} for j in snapshot.tasks):
+                        raise DomainError("PROJECT_BUSY", "Resolve pending jobs before queueing")
+            for current, body in [(project, request), *others]:
+                journal = Journal(current)
+                job = _start(current, journal, config, body)
+                pending.append((current, journal, job))
+                if others:
+                    job.stage = "queued"
                     journal.save(job)
-                if not isinstance(exc, DomainError):
-                    logging.getLogger("ainiee_manga").error("Job failed: %s", job.id)
-    except Exception as exc:
-        if receipt.done():
-            logging.getLogger("ainiee_manga").error("Could not finalize the job")
-        else:
-            receipt.set_exception(exc)
+            receipt.set_result(pending[0][2].summary())
+            if others and request.allow_cloud:
+                # Bind every queued volume to its translation settings before sending any text.
+                for current, journal, job in pending:
+                    journal.checkpoint(job)
+                    host = HostTranslator(config.host_root, volume_index=job.options.volume_index)
+                    job.text_rules = host.describe(current.metadata())
+                    journal.save(job)
+            for current, journal, job in pending:
+                if job.status == "running":
+                    Pipeline(
+                        current,
+                        job,
+                        config.host_root if config else None,
+                        180,
+                        service=request.vision_service,
+                    ).execute()
+                _publish(current, job, journal)
+                if job.status not in FINISHED:
+                    break
+        except Exception as exc:
+            if not receipt.done():
+                receipt.set_exception(exc)
+            elif not isinstance(exc, DomainError):
+                logging.getLogger("ainiee_manga").error("Could not finalize manga job")
+            for current, journal, job in pending:
+                if job.status == "running":
+                    job.status = "paused" if others else "failed"
+                    job.error = (
+                        (exc.code if isinstance(exc, DomainError) else "PIPELINE_ERROR")
+                        if not others
+                        else "QUEUE_PAUSED"
+                    )
+                    journal.save(job)
 
 
 def desk_router(store: Store, execution: WebExecution | None):
     router = APIRouter(prefix="/v1/projects/{project_id}")
     router.include_router(local_router(store))
 
+    @router.get("/jobs/{job_id}/report")
+    def volume_report(project_id: str, job_id: Id):
+        return report_for(store.project(project_id), job_id)[2]
+
+    @router.get(
+        "/jobs/{job_id}/reading.cbz",
+        response_class=FileResponse,
+        responses={
+            200: {
+                "content": {
+                    "application/vnd.comicbook+zip": {"schema": {"type": "string", "format": "binary"}}
+                }
+            }
+        },
+    )
+    def reading_copy(project_id: str, job_id: Id):
+        return Download(store.project(project_id), job_id)
+
     @router.post("/pages/{page_id}/preview")
     def preview_layers(project_id: str, page_id: str, body: Draft):
         return preview(store.project(project_id), page_id, body)
 
     @router.post("/pages/{page_id}/compose")
-    def commit_layers(project_id: str, page_id: str, body: SetScript):
+    def commit_layers(project_id: str, page_id: str, body: ComposeRequest):
         return save(store.project(project_id), page_id, body)
 
     @router.post("/pages:batch", response_model=EditResult, status_code=201)
@@ -351,8 +430,55 @@ def desk_router(store: Store, execution: WebExecution | None):
         if body.action != "run" and not body.page_id:
             raise DomainError("PAGE_REQUIRED", "Choose one page for this action", 422)
         project = store.project(project_id)
+        automated = body.traditional and body.traditional.workflow != "manual"
+        if (
+            body.traditional
+            and body.traditional.shorten
+            and not (automated and body.allow_cloud and body.traditional.auto_repair and execution)
+        ):
+            raise DomainError(
+                "OPTIONS_REQUIRED",
+                "Shortening requires explicit text authorization and automatic repair",
+                422,
+            )
+        if (
+            body.traditional
+            and body.traditional.visual_check
+            and (not automated or body.traditional.ocr != "vision")
+        ):
+            raise DomainError("OPTIONS_REQUIRED", "Visual review requires whole-page vision consent", 422)
+        if automated and (
+            body.page_id or body.action != "run" or body.reviewed or body.region_id or body.mark_id
+        ):
+            raise DomainError("OPTIONS_REQUIRED", "Automatic delivery requires a whole volume", 422)
+        if body.queue and (not automated or body.volume_index + len(body.queue) > 1_000_000):
+            raise DomainError("OPTIONS_REQUIRED", "Invalid volume queue", 422)
+        seen = {project_id}
+        others = []
+        primary = project.metadata()
+        for index, entry in enumerate(body.queue, 1):
+            other = store.project(entry.project_id)
+            meta = other.metadata()
+            if entry.project_id in seen or (meta.source_language, meta.target_language) != (
+                primary.source_language,
+                primary.target_language,
+            ):
+                raise DomainError("OPTIONS_REQUIRED", "Choose distinct volumes with the same languages", 422)
+            seen.add(entry.project_id)
+            others.append(
+                (
+                    other,
+                    body.model_copy(
+                        update={
+                            "queue": [],
+                            "volume_index": body.volume_index + index,
+                            "expected_cursor": entry.expected_cursor,
+                        }
+                    ),
+                )
+            )
         receipt = Future()
-        Thread(target=_execute, args=(project, execution, body, receipt), daemon=False).start()
+        Thread(target=_execute, args=(project, execution, body, receipt, others), daemon=False).start()
         return receipt.result()
 
     return router

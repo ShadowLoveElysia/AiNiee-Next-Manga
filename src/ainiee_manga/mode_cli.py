@@ -16,6 +16,7 @@ def add_commands(project_command):
     run.add_argument("--engine", choices=["direct", "traditional"], default="direct")
     run.add_argument("--ocr", choices=["rapidocr", "hayai", "cloud_ocr", "vision"], default="rapidocr")
     run.add_argument("--direction", choices=["auto", "horizontal", "vertical"], default="auto")
+    run.add_argument("--no-auto-repair", action="store_true", help="disable local recovery passes")
     resume = project_command("resume", "continue a paused job from its receipts")
     resume.add_argument("job_id")
     resume.add_argument(
@@ -229,7 +230,9 @@ def start_run(project, journal, args):
         options,
         [page.id for page in pages],
         reviewed=reviewed,
-        page_revisions={page.id: page.revision for page in pages} if options.replan else None,
+        page_revisions={page.id: page.revision for page in pages}
+        if options.replan or (traditional and traditional.workflow != "manual")
+        else None,
     )
 
 
@@ -268,7 +271,9 @@ def execute(project: ProjectStore, args):
         if (args.direction != "auto" or args.ocr != "rapidocr") and args.engine != "traditional":
             raise DomainError("OPTIONS_REQUIRED", "--direction requires --engine traditional", 422)
         args.traditional = (
-            Traditional(direction=args.direction, ocr=args.ocr) if args.engine == "traditional" else None
+            Traditional(direction=args.direction, ocr=args.ocr, auto_repair=not args.no_auto_repair)
+            if args.engine == "traditional"
+            else None
         )
         if not args.allow_cloud and not args.local_only:
             return start_run(project, journal, args)

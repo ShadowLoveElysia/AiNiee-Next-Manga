@@ -5,6 +5,7 @@ from pathlib import Path
 from time import sleep
 
 from .assets import verified_blob
+from .autocheck import OCR_ERRORS, VolumeMemory, discard_duplicate_marks, verify_source
 from .errors import DomainError
 from .host import HostTranslator
 from .jobs import Job, Journal
@@ -62,6 +63,7 @@ class Pipeline:
         self.journal = Journal(project)
         self.job = job
         self.metadata = project.metadata()
+        self.memory = VolumeMemory()
         self.provider = None
         mode = job.options.traditional
         if not mode:
@@ -180,6 +182,7 @@ class Pipeline:
 
         mode = self.job.options.traditional
         edge = information.edge_page(self.metadata, page.id)
+        crosscheck = mode.auto_repair and not mode.sends_images and self.job.options.until == "review"
         key = digest(
             [
                 "local-ocr-v2",
@@ -190,6 +193,7 @@ class Pipeline:
                 self.metadata.source_language,
                 mode.ocr,
                 recognition_revision(mode.ocr, edge=edge),
+                crosscheck,
                 self.job.options.recognition_target,
                 self.job.reviewed.model_dump() if self.job.reviewed else None,
             ]
@@ -215,6 +219,26 @@ class Pipeline:
                         self.job.options.traditional.ocr
                     ),
                 )
+                if crosscheck:
+                    if not page.script:
+                        observed = discard_duplicate_marks(observed)
+                    count = len(observed.items)
+                    try:
+                        observed, blank = verify_source(
+                            image,
+                            self.metadata.source_language,
+                            observed,
+                            lambda: self.journal.checkpoint(self.job),
+                            mode.ocr,
+                        )
+                    except DomainError as exc:
+                        if exc.code not in OCR_ERRORS:
+                            raise
+                        blank = False
+                    self.job.source_checks[page.id] = {
+                        "blank": blank,
+                        "recovered": max(0, len(observed.items) - count),
+                    }
             transcript = bind_observations(page, observed)
         self.job.devices.update(device_snapshot())
         self.journal.save_local_ocr(self.job, key, transcript.model_dump())
@@ -338,8 +362,18 @@ class Pipeline:
             for line in script.items:
                 if not line.locked and not line.layout and not line.is_mark:
                     line.layout = LayoutStyle(direction=self.job.options.traditional.direction)
+        if (
+            self.job.options.traditional
+            and self.job.options.traditional.shorten
+            and not page.script
+            and transcript.items
+            and not self.job.reviewed
+        ):
+            from .autocheck import shorten_dialogue
+
+            script = shorten_dialogue(self, page, script, transcript, history)
         request = HostScript(
-            client_edit_id="script_" + digest([self.job.id, key, page.revision]),
+            client_edit_id="script_" + digest([self.job.id, key, page.revision, script.model_dump()]),
             expected_revision=page.revision,
             script=script,
         )
@@ -369,6 +403,8 @@ class Pipeline:
         if context_stale(page, previous) and not opts.replan:
             raise DomainError("CONTEXT_STALE", "Use --replan to review changed context")
         if page.active_page_final and not opts.redraw and not opts.replan:
+            if opts.traditional:
+                self.memory.observe(page)
             return {"state": "accepted", "candidate_id": page.active_page_final}
         if not page.script or page.language_stale or opts.replan:
             if not opts.traditional:
@@ -376,15 +412,23 @@ class Pipeline:
             key, transcript = self._recognize(page)
             self.journal.checkpoint(self.job)
             result.update(transcript=key, items=len(transcript.items))
+            evidence = self.job.source_checks.get(page.id, {})
+            if evidence.get("recovered"):
+                result["recovered"] = evidence["recovered"]
             if not transcript.items:
+                if evidence.get("blank") and not page.script:
+                    return {"state": "auto_blank", "page_revision": page.revision}
                 return {"state": "needs_review", "issues": ["confirm_no_text"]}
             page = self._translate(page, transcript, previous)
+            self.job.page_revisions[page.id] = page.revision
+            self.journal.save(self.job)
         if opts.until == "translate":
             return {"state": "scripted", "script_hash": page.script_hash}
         if opts.traditional:
             from .traditional import render_traditional
 
-            return render_traditional(self, page)
+            conflicts = self.memory.observe(page) if opts.traditional.workflow != "manual" else ()
+            return render_traditional(self, page, conflicts)
         return render_page(self, page)
 
     def execute(self) -> dict:
@@ -396,6 +440,8 @@ class Pipeline:
             for key in job.pages:
                 self.journal.checkpoint(job)
                 if key in job.results:
+                    if job.options.traditional and job.options.traditional.workflow != "manual":
+                        self.memory.observe(self.project.page(key))
                     continue
                 page = self.project.page(key)
                 job.page_revisions.setdefault(key, page.revision)
@@ -411,6 +457,8 @@ class Pipeline:
                     if exc.code not in _REVIEW_ERRORS:
                         raise
                     result.update(state="needs_review", issues=[exc.code])
+                    if item_id := exc.details.get("item_id"):
+                        result["item_id"] = item_id
                     if job.diagnostic:
                         result["diagnostic"] = job.diagnostic.model_dump(exclude_none=True)
                         job.diagnostic = None

@@ -35,6 +35,10 @@ def _check_control(conn, job_id):
 class Traditional(Model):
     ocr: Literal["rapidocr", "hayai", "cloud_ocr", "vision"] = "rapidocr"
     direction: Literal["auto", "horizontal", "vertical"] = "auto"
+    workflow: Literal["manual", "smart", "auto"] = Field(default="manual", exclude_if=lambda x: x == "manual")
+    auto_repair: bool = Field(default=True, strict=True)
+    visual_check: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    shorten: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
 
     @property
     def sends_images(self):
@@ -92,6 +96,8 @@ class Cancellation(Model):
 
 
 class Job(Model):
+    delivery_error: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    source_checks: dict[Id, dict] = Field(default_factory=dict, exclude_if=lambda v: not v)
     page_revisions: dict[Id, int] = Field(default_factory=dict, exclude_if=lambda v: not v)
     diagnostic: FailureInfo | None = Field(default=None, exclude_if=lambda v: v is None)
     devices: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
@@ -110,6 +116,12 @@ class Job(Model):
 
     def summary(self):
         return {
+            **({"delivery_error": self.delivery_error} if self.delivery_error else {}),
+            **(
+                {"workflow": self.options.traditional.workflow}
+                if self.options.traditional and self.options.traditional.workflow != "manual"
+                else {}
+            ),
             **({"diagnostic": self.diagnostic.model_dump(exclude_none=True)} if self.diagnostic else {}),
             **({"devices": self.devices} if self.devices else {}),
             "id": self.id,
@@ -192,6 +204,26 @@ class Journal:
         with self.project.connect() as conn:
             return self._read(conn, job_id)
 
+    def interrupted(self, job):
+        """Inspect an abandoned automatic job only while holding the project lock."""
+        mode = job.options.traditional
+        if job.status != "running" or not mode or mode.workflow == "manual":
+            return job
+        with self.project.connect() as conn:
+            pending = conn.execute(
+                "SELECT 1 FROM attempts WHERE job_id=? AND status IN (?,?) LIMIT 1",
+                (job.id, *UNRESOLVED),
+            ).fetchone()
+            control = _request(conn, job.id)
+        if pending:
+            job.status, job.error = "outcome_unknown", "OUTCOME_UNKNOWN"
+        elif control:
+            job.error = _REQUESTS[control]
+            job.status = job.error.lower()
+        else:
+            job.status, job.error = "paused", "PAUSED"
+        return job
+
     def details(self, job_id: str) -> dict:
         with self.project.connect() as conn:
             job = self._read(conn, job_id)
@@ -220,6 +252,17 @@ class Journal:
                 json.loads(row[0])
                 for row in conn.execute("SELECT body FROM reports WHERE job_id=? ORDER BY rowid", (job_id,))
             ]
+        if (
+            job.status == "running"
+            and job.options.traditional
+            and job.options.traditional.workflow != "manual"
+        ):
+            try:
+                with exclusive(self.project):
+                    job = self.interrupted(self.get(job_id))
+            except DomainError as exc:
+                if exc.code != "PROJECT_BUSY":
+                    raise
         return {
             **job.summary(),
             "options": job.options.model_dump(),

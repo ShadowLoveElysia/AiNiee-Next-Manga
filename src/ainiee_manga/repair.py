@@ -37,6 +37,18 @@ def _expanded(mask, offset):
     return Image.fromarray(cv2.dilate(pixels, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))))
 
 
+def ink_components(strokes, scope):
+    """BallonsTranslator's binary XOR criterion for assigning ink to a mask."""
+    import cv2
+    import numpy as np
+
+    count, labels = cv2.connectedComponents(strokes)
+    covered = np.bincount(labels[scope], minlength=count)
+    owned = 2 * covered > np.bincount(labels.ravel(), minlength=count)
+    owned[0] = False
+    return labels, owned, covered
+
+
 def _paper_fringe(tile, paper, raw, mask):
     """Follow faint stroke edges on flat paper without expanding into nearby artwork."""
     if max(paper[:3]) - min(paper[:3]) > 8 or 16 < paper[1] < 239 or tile.getextrema()[3][0] < 255:
@@ -55,11 +67,7 @@ def _paper_fringe(tile, paper, raw, mask):
         return mask
 
     strokes = np.asarray(raw)
-    # BallonsTranslator's binary XOR criterion: a component belongs to the
-    # text when keeping it agrees with more mask pixels than dropping it.
-    count, labels = cv2.connectedComponents(strokes)
-    covered = np.bincount(labels[~outside], minlength=count)
-    owned = 2 * covered > np.bincount(labels.ravel(), minlength=count)
+    labels, owned, covered = ink_components(strokes, ~outside)
     # A tiny punctuation mark may only graze the mask. Complete it when
     # every remaining pixel lies within two pixels of the detection.
     close = cv2.dilate(np.asarray(mask), np.ones((5, 5), "uint8"))
