@@ -108,6 +108,8 @@ def inspect(image, language, checkpoint, *, edge=False):
         lines = (
             _rows(candidates[it.bounds], it.bounds) if it.role == "text" and it.bounds in candidates else ()
         )
+        if lines and len(lines) == it.bullets:
+            lines = tuple((it.bounds[0], y, r, b) for _, y, r, b in lines)
         result.append(replace(it, lines=lines) if lines else it)
     for it in _supplement(uncovered):
         if not any(highres._overlap(box, it.bounds) for box in known):

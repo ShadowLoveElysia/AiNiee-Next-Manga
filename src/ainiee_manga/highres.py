@@ -1,6 +1,6 @@
 """Optional Koharu Layout HighRes ONNX detection in working page coordinates."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from threading import Lock
 
@@ -26,6 +26,7 @@ class Instance:
     score: float | None
     mask: Image.Image | None
     lines: tuple[tuple[int, int, int, int], ...] = ()
+    bullets: int = 0
 
 
 def _overlap(a, b):
@@ -126,6 +127,54 @@ def _decode(outputs, tile, part, kept):
             raise DomainError("OCR_LIMIT", "Too many layout regions", 422)
 
 
+def _list_margin(image, item, regions):
+    """Recover a clipped column of list dots only when every dot faces a text row."""
+    import cv2
+    import numpy as np
+
+    x, y, r, b = item.bounds
+    height = b - y
+    pad = min(16, x, height // 8)
+    if item.role != "text" or pad < 5 or r - x < 1.5 * height or item.mask is None:
+        return item
+    with image.crop((x - pad, y, x + pad, b)) as strip:
+        ink = (np.asarray(strip.convert("L")) < 170).astype("uint8")
+    count, _, stats, centers = cv2.connectedComponentsWithStats(ink)
+    if not 3 <= count - 1 <= 12:
+        return item
+    pitch = height / (count - 1)
+    centers = centers[1:]
+    if not 12 <= pitch <= 96 or np.ptp(centers[:, 0]) > 0.15 * pitch or centers[:, 0].mean() >= pad:
+        return item
+    text = np.asarray(item.mask)
+    for i, index in enumerate(centers[:, 1].argsort()):
+        a, _, w, h, area = stats[index + 1]
+        mid = centers[index, 1]
+        if (
+            min(a, 2 * pad - a - w) < 2
+            or area < 4
+            or not 0.5 <= w / h <= 2
+            or max(w, h) > 0.3 * pitch
+            or abs(mid - (i + 0.5) * pitch) > 0.2 * pitch
+            or not text[int(mid - pitch / 4) : int(mid + pitch / 4), : int(pitch)].any()
+        ):
+            return item
+    left = max(x - pad, x - pad + int(stats[1:, 0].min()) - 3)
+    margin = (left, y, x, b)
+    if any(it.role in ("text", "sfx") and _overlap(margin, it.bounds) for it in regions):
+        return item
+    panel = panel_for(regions, item.bounds)
+    if panel and left < panel[0]:
+        return item
+    if (r - left) * height > 8_000_000:
+        return item
+    mask = Image.new("L", (r - left, height))
+    mask.paste(item.mask, (x - left, 0))
+    marks = Image.fromarray(ink * 255)
+    mask.paste(255, (x - pad - left, 0, x + pad - left, height), marks)
+    return replace(item, bounds=(left, y, r, b), mask=mask, bullets=count - 1)
+
+
 def detect(image, checkpoint=None):
     """Share one page of compact masks between recognition, cleanup and lettering."""
     global _recent
@@ -149,7 +198,9 @@ def detect(image, checkpoint=None):
                 outputs = vision_models._infer(path, lambda inputs: _prepare(tile, inputs))
                 _decode(outputs, tile, part, kept)
                 del outputs
-        result = tuple(kept)
+        result = tuple(_list_margin(image, it, kept) for it in kept)
+        if sum(_area(it.bounds) for it in result if it.mask) > MAX_PAGE_PIXELS:
+            raise DomainError("OCR_LIMIT", "Too many layout regions", 422)
         _recent = (key, result) if key else None
         return result
 

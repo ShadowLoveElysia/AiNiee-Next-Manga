@@ -66,6 +66,14 @@ $first = $volume.pages[0]
 
 清字和排版共用检测结果。清字优先填纯色或延续网点，复杂背景按遮罩连通块取原图上下文，局部插值或使用已安装的 LaMa，仅回贴遮罩内像素。共用气泡的文字块有明确空隙时分配独立排字区。至少三处自动对白有安全区时，参考实测可容字号中位数协调接近的字号。已有候选的清字底图仍按原有条件复用。
 
+HighRes 会检查宽文字块左侧紧邻的圆点。连续 3 至 12 个小点与正文对齐、间距稳定，且补入区域没有越过所属分格或碰到其他文字、拟声词时，清字遮罩会补上这些点。复核行数与点数一致时，识别裁片也包含这些点。升级后重新识别会使用新的检测结果，原有台词和已保存的底图不会自动重写。
+
+清字采用以下局部判据，预览和正式合成共用同一实现。
+
+- 偏移至少为 10 且本机有 OpenCV 时，在接近纯白或纯黑的不透明纸面上，参考 [BallonsTranslator 的连通块筛选](https://github.com/dmMaze/BallonsTranslator/blob/fb4a3a410eb03b148a6074ee1c9d47e61825550c/ballontranslator/modules/textdetector/ctd/textmask.py#L105-L146)，根据笔画与已有遮罩的重合度补齐相连的浅色字边，保护从外部伸入的画线。网点延续不使用这一步。
+- 参考 [Koharu 的背景取样](https://github.com/koharu-rs/koharu/blob/86574ac27c7ad84a992e7ce9e90e49d4f4b6ba4f/crates/koharu-pipeline/src/stages/inpaint/flat.rs#L219-L323)，局部取色与插值排除同一文字框内其余待修像素。在复杂背景上，HighRes 遮罩里单独成块、横纵方向均呈周期性的小片网点会保留原图。网点与字形相连时仍需检查修复效果。
+- 参考 [manga-translator-ui 的同框合并](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/inpainting/ballon_fill.py#L421-L524)，同框紧凑的文字共用一次修复。以实际遮罩面积判断疏密，给 512 像素的 LaMa 输入保留上下文。分散或过大的区域继续逐块处理，空隙保留原图。
+
 ### 本地分步预览
 
 查看 `GET /v1/capabilities` 的 `stages`。以下均为工程下的 `POST /v1/projects/{project_id}/pages/{page_id}/...`，要求原有 Bearer 鉴权。请求使用最新工程快照的 `expected_cursor` 和页面的 `expected_revision`。冲突返回 409。操作不修改台词、候选或修订号，也不调用图像服务。

@@ -7,6 +7,7 @@ from . import vision_models
 from .errors import DomainError
 
 DEFAULT_OFFSET = 10
+_MAX_BLOCK_COVERAGE = 0.86
 
 
 def legacy_mask(original, instances):
@@ -36,6 +37,58 @@ def _expanded(mask, offset):
     return Image.fromarray(cv2.dilate(pixels, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))))
 
 
+def _paper_fringe(tile, paper, raw, mask):
+    """Follow faint stroke edges on flat paper without expanding into nearby artwork."""
+    if max(paper[:3]) - min(paper[:3]) > 8 or 16 < paper[1] < 239 or tile.getextrema()[3][0] < 255:
+        return mask
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        return mask
+
+    gray = np.asarray(tile.convert("L"))
+    level = round(0.299 * paper[0] + 0.587 * paper[1] + 0.114 * paper[2])
+    outside = np.asarray(mask) == 0
+    samples = np.count_nonzero(outside)
+    if not samples or np.count_nonzero(outside & (cv2.absdiff(gray, level) > 8)) > 0.1 * samples:
+        return mask
+
+    strokes = np.asarray(raw)
+    # BallonsTranslator's binary XOR criterion: a component belongs to the
+    # text when keeping it agrees with more mask pixels than dropping it.
+    count, labels = cv2.connectedComponents(strokes)
+    covered = np.bincount(labels[~outside], minlength=count)
+    owned = 2 * covered > np.bincount(labels.ravel(), minlength=count)
+    # A tiny punctuation mark may only graze the mask. Complete it when
+    # every remaining pixel lies within two pixels of the detection.
+    close = cv2.dilate(np.asarray(mask), np.ones((5, 5), "uint8"))
+    enclosed = covered > 0
+    enclosed[labels[close == 0]] = False
+    owned |= enclosed
+    owned[0] = False
+    seeds = owned[labels]
+    del labels
+    if not seeds.any():
+        return mask
+    other = (strokes > 0) & ~seeds
+    result = np.array(mask)
+    seeds &= ~outside
+    near = cv2.dilate(seeds.astype("uint8"), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
+    if other.any():
+        # Preserve lines entering the mask from outside, including their soft edges.
+        other = other.astype("uint8")
+        result[cv2.dilate(other, np.ones((3, 3), "uint8")) > 0] = 0
+        near[cv2.dilate(other, np.ones((7, 7), "uint8")) > 0] = 0
+    contrast = cv2.subtract(level, gray) if level >= 128 else cv2.subtract(gray, level)
+    count, labels = cv2.connectedComponents(((contrast > 1) & (near > 0)).astype("uint8"))
+    attached = np.zeros(count, bool)
+    attached[labels[seeds]] = True
+    attached[0] = False
+    result[attached[labels]] = 255
+    return Image.fromarray(result)
+
+
 def plan(tile, original, box, detected=None, *, support=None, offset=DEFAULT_OFFSET):
     from .traditional import _ink_style, _screen_tone
 
@@ -48,6 +101,8 @@ def plan(tile, original, box, detected=None, *, support=None, offset=DEFAULT_OFF
     elif solid:
         mask = raw.filter(ImageFilter.MaxFilter(5)) if offset == DEFAULT_OFFSET else _expanded(raw, offset)
     if solid:
+        if offset >= DEFAULT_OFFSET:
+            mask = _paper_fringe(tile, paper, raw, mask)
         return Removal(ink, em, mask, paper, "solid")
     try:
         import cv2
@@ -75,24 +130,85 @@ def plan(tile, original, box, detected=None, *, support=None, offset=DEFAULT_OFF
             halo = cv2.dilate(pixels, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
             mask = Image.fromarray(halo)
         return Removal(ink, em, mask, Image.fromarray(tone), "tone")
-    if np.mean(np.asarray(mask) > 0) > 0.86:
+    if np.mean(np.asarray(mask) > 0) > _MAX_BLOCK_COVERAGE:
         raise DomainError("BACKGROUND_COMPLEX", "Not enough surrounding paper")
+    if support is not None and offset >= DEFAULT_OFFSET:
+        refined = _paper_fringe(tile, paper, raw, mask)
+        if np.mean(np.asarray(refined) > 0) <= _MAX_BLOCK_COVERAGE:
+            mask = refined
+    if support is not None and ink == 0:
+        mask = _keep_dot_patterns(tile, mask)
     return Removal(ink, em, mask, None, "blocks")
 
 
-def _blocks(mask):
+def _components(mask):
     import cv2
     import numpy as np
 
     count, labels, stats, _ = cv2.connectedComponentsWithStats(np.asarray(mask), connectivity=8)
     if count > 129:
         raise DomainError("BACKGROUND_COMPLEX", "Too many disconnected regions to repair", 422)
-    for i in range(1, count):
-        x, y, w, h, _ = map(int, stats[i])
+    return labels, stats[1:]
+
+
+def _repeated_dots(gray, part):
+    """Screen dots repeat across both axes. A row of punctuation alone does not."""
+    import cv2
+    import numpy as np
+
+    _, ink = cv2.threshold(np.where(part, gray, 255), 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    areas = cv2.connectedComponentsWithStats(ink)[2][1:, cv2.CC_STAT_AREA]
+    if len(areas) < 12 or areas.max() > 3 * np.median(areas):
+        return False
+    for values, inside in ((gray, part), (gray.T, part.T)):
+        errors = []
+        for step in range(1, min(12, values.shape[1] // 3) + 1):
+            valid = inside[:, step:] & inside[:, :-step]
+            if valid.sum() < part.sum() / 3:
+                return False
+            errors.append(cv2.absdiff(values[:, step:], values[:, :-step])[valid].mean())
+        if errors[0] < 8 or min(errors[2:]) >= 0.8 * errors[0]:
+            return False
+    return True
+
+
+def _keep_dot_patterns(tile, mask):
+    import numpy as np
+
+    labels, stats = _components(mask)
+    if len(stats) < 2:
+        return mask
+    keep = np.zeros(len(stats) + 1, bool)
+    for index, (x, y, w, h, _) in enumerate(stats, 1):
+        if min(w, h) < 12 or max(w, h) > 96:
+            continue
+        part = labels[y : y + h, x : x + w] == index
+        with tile.crop((x, y, x + w, y + h)) as crop:
+            keep[index] = _repeated_dots(np.asarray(crop.convert("L")), part)
+    if not keep.any() or keep[1:].all():
+        return mask
+    return Image.fromarray(np.where(keep[labels], np.uint8(0), np.asarray(mask)))
+
+
+def _blocks(mask):
+    import cv2
+    import numpy as np
+
+    labels, stats = _components(mask)
+    if len(stats) > 1:
+        # MTU groups compact same-region lettering. Use actual ink area here so
+        # sparse, nested components stay independent. Leave context at 1:1 scale.
+        x, y, r, b = mask.getbbox()
+        area = int(stats[:, cv2.CC_STAT_AREA].sum())
+        if max(r - x, b - y) <= 448 and (r - x) * (b - y) <= 2.5 * area:
+            yield (x, y, r, b), np.asarray(mask)[y:b, x:r]
+            return
+    for i, row in enumerate(stats, 1):
+        x, y, w, h, _ = map(int, row)
         yield (x, y, x + w, y + h), (labels[y : y + h, x : x + w] == i).astype(np.uint8) * 255
 
 
-def _repair_block(original, box, pixels, panel):
+def _repair_block(original, box, pixels, panel, covered, origin):
     import cv2
     import numpy as np
 
@@ -105,22 +221,28 @@ def _repair_block(original, box, pixels, panel):
     local = np.zeros(rgb.shape[:2], np.uint8)
     a, c = pos
     local[c : c + b - y, a : a + r - x] = pixels
-    ring = (cv2.dilate(local, np.ones((7, 7), np.uint8)) > 0) & (local == 0)
+    # Exclude every neighbouring letter from the sampling ring and Telea's
+    # input, but only composite the current component.
+    nearby = tuple(v - origin[i % 2] for i, v in enumerate(area))
+    with covered.crop(nearby) as holes:
+        excluded = np.asarray(holes)
+    ring = (cv2.dilate(local, np.ones((7, 7), np.uint8)) > 0) & (excluded == 0)
     if ring.sum() >= 16:
         background = rgb[ring].astype(np.float32)
         color = np.median(background, axis=0)
-        if np.max(np.abs(background - color)) <= 16:
+        error = np.abs(background - color)
+        if error.max() <= 16 or (error.mean(axis=0).max() < 10 and error.max() <= 64):
             return Image.new("RGB", (r - x, b - y), tuple(map(int, color))), "solid"
         # A smooth gradient is cheaper to interpolate locally than to synthesize.
         rows, cols = np.where(ring)
         coords = np.column_stack((rows, cols, np.ones(len(rows))))
         plane, _, rank, _ = np.linalg.lstsq(coords, background, rcond=None)
         if rank == 3 and np.max(np.abs(coords @ plane - background)) <= 16:
-            return _telea(rgb, local, pos, pixels.shape), "telea"
+            return _telea(rgb, excluded, pos, pixels.shape), "telea"
     result = vision_models.inpaint(original, box, pixels, panel=panel)
     if result is not None:
         return result, "lama"
-    return _telea(rgb, local, pos, pixels.shape), "telea"
+    return _telea(rgb, excluded, pos, pixels.shape), "telea"
 
 
 def _telea(rgb, local, pos, shape):
@@ -140,7 +262,7 @@ def apply(tile, original, box, removal, checkpoint, *, panel=None):
     for local, pixels in _blocks(removal.mask):
         checkpoint()
         absolute = tuple(v + box[i % 2] for i, v in enumerate(local))
-        result, method = _repair_block(original, absolute, pixels, panel)
+        result, method = _repair_block(original, absolute, pixels, panel, removal.mask, box[:2])
         with result:
             tile.paste(result, local, Image.fromarray(pixels))
         methods.append(method)
