@@ -3,6 +3,7 @@
 import hashlib
 import os
 import re
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from unicodedata import east_asian_width
@@ -13,6 +14,19 @@ from .errors import DomainError
 from .linebreak import Paragraph
 
 _VERTICAL = str.maketrans("，。、！？：；（）「」『』…—", "︐︒︑︕︖︓︔︵︶﹁﹂﹃﹄︙︱")
+_BOLD_FACES = {
+    "msyh.ttc": "msyhbd.ttc",
+    "YuGothM.ttc": "YuGothB.ttc",
+    "NotoSansCJK-Regular.ttc": "NotoSansCJK-Bold.ttc",
+    "malgun.ttf": "malgunbd.ttf",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class SourceTypography:
+    size: int
+    bold: bool
+    column_gap: float
 
 
 @lru_cache(maxsize=1)
@@ -52,11 +66,19 @@ def _missing(path: Path, char: str) -> bool:
     return bytes(font.getmask(char)) == bytes(font.getmask("\U0010ffff"))
 
 
-def _choose(text: str):
+def _choose(text: str, *, bold=False):
     chars = {c for c in text if not c.isspace()}
     choices = _fonts()
     if not os.environ.get("AINIEE_MANGA_FONT") and re.search(r"[ぁ-ヿ]", text):
         choices = sorted(choices, key=lambda p: p.name not in {"YuGothM.ttc", "msgothic.ttc"})
+    if bold and not os.environ.get("AINIEE_MANGA_FONT"):
+        weighted = []
+        for path in choices:
+            variant = _BOLD_FACES.get(path.name)
+            if variant and path.with_name(variant).is_file():
+                weighted.append(path.with_name(variant))
+            weighted.append(path)
+        choices = weighted
     for path in choices:
         try:
             if not any(_missing(path, c) for c in chars):
@@ -66,7 +88,7 @@ def _choose(text: str):
     raise DomainError("FONT_MISSING", "No local font covers this text", 422)
 
 
-def _bands(mask, inner, vertical, step, gap, count, shift):
+def _bands(mask, inner, vertical, step, gap, count, shift, *, measured):
     """Intersect every scanline in a band around the same alignment axis."""
     import numpy as np
 
@@ -87,6 +109,11 @@ def _bands(mask, inner, vertical, step, gap, count, shift):
         a, z = np.flatnonzero(~valid[:center]), np.flatnonzero(~valid[center:])
         left = int(a[-1]) + 1 if len(a) else 0
         right = int(z[0]) + center if len(z) else len(valid)
+        if vertical and measured:
+            if right - left < 3:
+                return []
+            lines.append((left + 1, pos, right - left - 2))
+            continue
         half = min(center - left, right - center) - 1
         if half < 1:
             return []
@@ -94,7 +121,7 @@ def _bands(mask, inner, vertical, step, gap, count, shift):
     return lines[::-1] if vertical else lines
 
 
-def _break_lines(paragraph, measure, frame, step, gap, size, contour):
+def _break_lines(paragraph, measure, frame, step, gap, size, contour, prefer_columns=False):
     x, y, w, h = frame
     vertical = paragraph.vertical
     if vertical:
@@ -118,13 +145,22 @@ def _break_lines(paragraph, measure, frame, step, gap, size, contour):
             break
         offset = max(1, size // 4)
         for shift in (0, -offset, offset):
-            bands = _bands(mask, inner, vertical, step, gap, count, shift)
+            bands = _bands(mask, inner, vertical, step, gap, count, shift, measured=paragraph.measured)
             if not bands:
                 continue
-            result = paragraph.wrap(measure, [b[2] for b in bands], exact=True, emergency=size == 7)
+            # A vertical paragraph has one shared head. Reserve it while
+            # solving the breaks, before picking the best layout.
+            if vertical and paragraph.measured:
+                head = max(a for a, _, _ in bands)
+                widths = [a + span - head for a, _, span in bands]
+            else:
+                widths = [span for _, _, span in bands]
+            result = paragraph.wrap(measure, widths, exact=True, emergency=size == 7)
             if result:
                 score, rows = result
                 score += abs(shift) / size
+                if prefer_columns and count == 1:
+                    score += 2.2
                 if not best or score < best[0]:
                     best = (score, rows, bands)
     return best
@@ -136,7 +172,7 @@ def _vertical_glyph(path, font, unit, chunk, japanese):
         display = chunk
     left, t, r, b = font.getbbox(display)
     turn = unit.turn or (display in "ー―—…‥" and r - left > 2 * (b - t))
-    punct = display in "、。，︐︒︑" and (japanese or chunk in "、。")
+    punct = display in "、。，︐︒︑" and (japanese or chunk in "、。，")
     return display, font, turn, punct
 
 
@@ -162,6 +198,10 @@ def _metrics(paragraph, path, size, japanese):
             glyphs.append((display, face, rotate, punct))
             step = max(step, b - t if rotate else r - left)
             length = max(size, r - left if rotate else b - t)
+            if punct:
+                visible = face.getmask(display, mode="L").getbbox()
+                if visible:
+                    length = max((size + 1) // 2, visible[3] - visible[1] + size // 5)
         else:
             _, t, _, b = font.getbbox(chunk)
             if b > t:
@@ -185,7 +225,7 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
     units, text = paragraph.units, paragraph.text
     tallest = max(measure(a, b) for a, b in rows)
     if paragraph.vertical:
-        center = bands[0][0] + bands[0][2] // 2
+        center = sum(2 * start + span for start, _, span in bands) // (2 * len(bands))
         last = min(y + w - measure(a, b) for (a, b), (y, _, w) in zip(rows, bands, strict=True))
         start_y = max(min(last, center - tallest // 2), max(y for y, _, _ in bands))
         if any(start_y + measure(a, b) > y + w for (a, b), (y, _, w) in zip(rows, bands, strict=True)):
@@ -206,7 +246,14 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
                 ImageDraw.Draw(glyph).text((-left, -t), chunk, fill=255, font=font)
                 if rotate:
                     glyph = glyph.transpose(Image.Transpose.ROTATE_270)
+                # Font bearings may include the full baseline below a short
+                # horizontal stroke. Centre the painted glyph in its cell.
+                visible = glyph.getbbox() if paragraph.measured or punct else None
+                if visible:
+                    glyph = glyph.crop(visible)
                 height = int(measure(j, j + 1))
+                if glyph.height > height or glyph.width > step:
+                    return None
                 dx, dy = (step - glyph.width) // 2, (height - glyph.height) // 2
                 if punct:
                     dx, dy = max(0, step - glyph.width - size // 10), min(size // 10, height - glyph.height)
@@ -217,7 +264,7 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
             left, t, r, bot = font.getbbox(chunk)
             if r - left > space or t + baseline < 0 or bot + baseline > step:
                 return None
-            if len(paragraph.fields) >= 2 and space >= tallest:
+            if paragraph.align_left and space >= tallest:
                 x = along + (space - max(r - left, round(tallest))) // 2
             else:
                 x = along + (space - r + left) // 2
@@ -260,6 +307,8 @@ def lettering(
     language="",
     protected=(),
     contour=None,
+    source: SourceTypography | None = None,
+    balance=False,
 ) -> Image.Image:
     w, h = bounds
     if fixed and not preferred:
@@ -269,24 +318,43 @@ def lettering(
     vertical = direction == "vertical" or (
         direction == "auto" and h > w * 1.35 and any(east_asian_width(c) in "WF" for c in text)
     )
-    path = _choose(text)
+    path = _choose(text, bold=bool(source and source.bold))
     japanese = language.casefold() in {"ja", "ja-jp", "japanese", "日本語", "日语", "日語"} or bool(
         re.search(r"[ぁ-ヿ]", text)
     )
-    paragraph = Paragraph(text, vertical, protected)
+    paragraph = Paragraph(text, vertical, protected, measured=source is not None)
+    balance = balance and not fixed and paragraph.cjk and len(text) <= 80 and not re.search(r"[\r\n]", text)
+    source_gap = source.column_gap if source and vertical and contour else 0
+    prefer_columns = balance and source_gap > 0 and paragraph.content[-1] >= 6
     inset = 1 if contour else max(1, min(w, h) // 24)
     frame = (inset, inset, w - 2 * inset, h - 2 * inset)
     low, high = preferred if fixed else 7, min(180, *frame[2:], preferred or 180)
     best = None
+
+    def attempt(size):
+        metrics = _metrics(paragraph, path, size, japanese)
+        gap = max(1, (round(size * 0.20) if vertical else size // 8) + spacing)
+        plan = _break_lines(paragraph, metrics[1], frame, metrics[0], gap, size, contour, prefer_columns)
+        if plan and source_gap > 0.2 and not spacing and len(plan[1]) == 2:
+            wider = round(size * min(0.45, source_gap))
+            if wider > gap:
+                alternative = _break_lines(
+                    paragraph, metrics[1], frame, metrics[0], wider, size, contour, prefer_columns
+                )
+                if alternative and alternative[1] == plan[1]:
+                    plan = alternative
+        alpha = _draw(paragraph, path, size, bounds, metrics, plan) if plan else None
+        return alpha, plan
+
     while low <= high:
         # Most short captions already fit at the requested cap.
         size = high if best is None and preferred and high == preferred else (low + high) // 2
-        metrics = _metrics(paragraph, path, size, japanese)
-        gap = max(1, (round(size * 0.20) if vertical else size // 8) + spacing)
-        plan = _break_lines(paragraph, metrics[1], frame, metrics[0], gap, size, contour)
-        alpha = _draw(paragraph, path, size, bounds, metrics, plan) if plan else None
+        alpha, plan = attempt(size)
         if alpha:
+            if best:
+                best.close()
             best = alpha
+            rows = plan[1]
             low = size + 1
         else:
             high = size - 1
@@ -296,4 +364,22 @@ def lettering(
             "Translation cannot fit without clipping",
             422,
         )
+    largest = best.info["font_size"]
+    if balance and largest > 10:
+        quality = paragraph.break_quality(rows)
+        floor = max(10, largest * 9 // 10)
+        for size in sorted({largest - 1, round(largest * 0.95), floor}, reverse=True):
+            if quality == (0, 0):
+                break
+            if not floor <= size < largest:
+                continue
+            alpha, plan = attempt(size)
+            if alpha:
+                candidate = paragraph.break_quality(plan[1])
+                if candidate < quality and not (prefer_columns and len(plan[1]) == 1):
+                    best.close()
+                    best, quality = alpha, candidate
+                else:
+                    alpha.close()
+    best.info["fit_size"] = largest
     return best

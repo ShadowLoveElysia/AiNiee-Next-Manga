@@ -89,6 +89,28 @@ def _paper_fringe(tile, paper, raw, mask):
     return Image.fromarray(result)
 
 
+def _tone_outline(tile, mask, tone):
+    """Stop at the first ring that already matches the adjacent screen."""
+    import cv2
+    import numpy as np
+
+    gray = np.asarray(tile.convert("L"))
+    expected = np.asarray(tone.convert("L"))
+    pixels = np.array(mask)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    for depth in range(3):
+        ring = (cv2.dilate(pixels, kernel) > 0) & (pixels == 0)
+        if ring.sum() < 16:
+            break
+        actual, reference = gray[ring], expected[ring]
+        excess = (actual >= 245).mean() - (reference >= 245).mean()
+        if actual.mean() - reference.mean() < (5 if depth else 12) or excess < (0.02 if depth else 0.08):
+            break
+        # A neighbouring line may run into the same rim. Keep its dark core.
+        pixels[ring & (gray >= 100)] = 255
+    return Image.fromarray(pixels)
+
+
 def plan(tile, original, box, detected=None, *, support=None, offset=DEFAULT_OFFSET):
     from .traditional import _ink_style, _screen_tone
 
@@ -126,10 +148,13 @@ def plan(tile, original, box, detected=None, *, support=None, offset=DEFAULT_OFF
         mask = _expanded(Image.fromarray(pixels), offset)
     tone = _screen_tone(original, box) if ink == 0 else None
     if tone is not None:
+        screen = Image.fromarray(tone)
         if support is None and offset == DEFAULT_OFFSET:
             halo = cv2.dilate(pixels, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
             mask = Image.fromarray(halo)
-        return Removal(ink, em, mask, Image.fromarray(tone), "tone")
+        elif support is not None and offset >= DEFAULT_OFFSET:
+            mask = _tone_outline(tile, mask, screen)
+        return Removal(ink, em, mask, screen, "tone")
     if np.mean(np.asarray(mask) > 0) > _MAX_BLOCK_COVERAGE:
         raise DomainError("BACKGROUND_COMPLEX", "Not enough surrounding paper")
     if support is not None and offset >= DEFAULT_OFFSET:

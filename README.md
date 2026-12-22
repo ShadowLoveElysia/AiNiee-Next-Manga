@@ -60,6 +60,10 @@ $first = $volume.pages[0]
 
 传统排版参考 [Koharu 0.123.1](https://github.com/koharu-rs/koharu/tree/5bf92bb705caf2ee2e0c51e7f52d6b13d3bfff6d) 的整段断行、竖排混排和气泡分行思路，使用本地字体测量和现有分割蒙版独立实现。竖排从右向左齐头，短数字和成对问叹号可合占一格。缺少可靠气泡轮廓时退回矩形，保留人工检查和调整入口。
 
+自动对白在有 HighRes 文字遮罩时参考[原稿的行列宽度与笔画](https://github.com/koharu-rs/koharu/blob/86574ac27c7ad84a992e7ce9e90e49d4f4b6ba4f/crates/koharu-ml/src/koharu_layout_highres/measure.rs#L215-L316)。排版会降低细小注音对字号的影响，粗笔画对白优先试用同系列粗体。缺少粗体或字符覆盖不完整时继续按原顺序选字体。指定 `AINIEE_MANGA_FONT` 后优先使用指定字体。自动匹配无法精确还原原作字体。
+
+竖排先找各列都能开始的位置，再按各自剩余高度断行。原稿有多列时，较长的译文优先试排多列。参考 [MTU 的单字行与标点评分](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/rendering/auto_linebreak.py#L85-L122)及[中文后缀处理](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/rendering/chinese_linebreak.py#L547-L585)，中日文短对白最多再试三个相近字号，尽量让句尾助词跟随正文。使用本地规则，无需下载分词模型。保留人工换行、指定字号和手动排字区，不会改写译文。多行项目符号列表优先左对齐。
+
 **HighRes** 是来自 [Koharu](https://github.com/koharu-rs/koharu) 的高分辨率漫画版面检测模型。使用支持 HighRes 的扩展时，可在漫画工作台的模型列表中单独安装 [HighRes](https://huggingface.co/erdeneetemp/koharu-layout-highres-onnx)（ONNX，约 175 MB，Apache-2.0），再选本地 Hayai。常用模型包保持不变。命令行和 API 仍使用标识 `koharu_layout_highres`。未安装或启动前设置 `AINIEE_MANGA_HIGHRES=0` 时，Hayai 沿用 RapidOCR 和可选 CTD 的检测方式。已安装的权重校验失败时请重新校验模型。CPU 运行高分辨率模型较慢，推荐有足够显存时使用。
 
 普通对白按分格、气泡、文字块处理，拟声词只列为检测结果。工程首页、末页和有较大气泡外文字块的页面会用本地 RapidOCR 复核横向行框。连续至少三行且间距稳定时，Hayai 逐行识别，结果保留换行并归入同一文字块。此处借鉴 [MTU 的分行检测](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/detection/default.py)，采用现有识别组件。不会因此启用云端识图。属性列表优先横排，组合数值、加成和等级标记尽量保持完整。手动方向、字号和排字区优先。
@@ -73,6 +77,8 @@ HighRes 会检查宽文字块左侧紧邻的圆点。连续 3 至 12 个小点�
 - 偏移至少为 10 且本机有 OpenCV 时，在接近纯白或纯黑的不透明纸面上，参考 [BallonsTranslator 的连通块筛选](https://github.com/dmMaze/BallonsTranslator/blob/fb4a3a410eb03b148a6074ee1c9d47e61825550c/ballontranslator/modules/textdetector/ctd/textmask.py#L105-L146)，根据笔画与已有遮罩的重合度补齐相连的浅色字边，保护从外部伸入的画线。网点延续不使用这一步。
 - 参考 [Koharu 的背景取样](https://github.com/koharu-rs/koharu/blob/86574ac27c7ad84a992e7ce9e90e49d4f4b6ba4f/crates/koharu-pipeline/src/stages/inpaint/flat.rs#L219-L323)，局部取色与插值排除同一文字框内其余待修像素。在复杂背景上，HighRes 遮罩里单独成块、横纵方向均呈周期性的小片网点会保留原图。网点与字形相连时仍需检查修复效果。
 - 参考 [manga-translator-ui 的同框合并](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/inpainting/ballon_fill.py#L421-L524)，同框紧凑的文字共用一次修复。以实际遮罩面积判断疏密，给 512 像素的 LaMa 输入保留上下文。分散或过大的区域继续逐块处理，空隙保留原图。
+
+- 采用网点延续时，若 HighRes 遮罩外围的亮度和高亮像素比例都明显高于两侧网点，默认偏移及以上会逐圈补清白描边，最多三圈。检测不到亮边就停止。已有候选复用旧底图时不会重新清字。
 
 ### 本地分步预览
 

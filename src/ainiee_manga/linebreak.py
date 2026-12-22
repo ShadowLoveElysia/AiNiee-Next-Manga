@@ -20,6 +20,8 @@ _VALUE = re.compile(
 )
 _FIELD = re.compile(r"(?<![^\s/／])[^\s\d:：/／，。、]{1,10}[：:][ \t]*")
 _RANK = re.compile(r"[(（][A-Za-z]{1,3}[+＋-]?[级級]?[)）]")
+_LIST_ITEM = re.compile(r"^[ \t]*[·・•●▪◆][ \t]*\S", re.MULTILINE)
+_PAUSE = frozenset("，。、！？：；…‥!?;:")
 
 
 def structured(text):
@@ -109,17 +111,29 @@ def _costs(text, protected):
 
 
 class Paragraph:
-    def __init__(self, text, vertical=False, protected=()):
+    def __init__(self, text, vertical=False, protected=(), *, measured=False):
         self.text = text
         self.units = list(_units(text, vertical))
         self.costs = _costs(text, protected)
         self.vertical = vertical
+        self.measured = measured
         self.fields = set()
         if not vertical and structured(text):
             for match in _FIELD.finditer(text):
                 if _VALUE.match(text, match.end()):
                     self.fields.add(match.start())
         self.split_fields = len(self.fields) >= 2 and "\n" not in text and "\r" not in text
+        self.align_left = len(self.fields) >= 2 or len(_LIST_ITEM.findall(text)) >= 2
+        self.cjk = bool(re.search(r"[ぁ-ヿ㐀-鿿]", text))
+        self.content = [0]
+        for unit in self.units:
+            count = sum(c.isalnum() for c in text[unit.start : unit.end])
+            self.content.append(self.content[-1] + count)
+        self.pauses = {
+            i
+            for i, unit in enumerate(self.units, 1)
+            if text[unit.end - 1] in _PAUSE and 0 < self.content[i] < self.content[-1]
+        }
         self.penalties = [None] + [self.penalty(i) for i in range(1, len(self.units) + 1)]
 
     def penalty(self, end):
@@ -131,11 +145,37 @@ class Paragraph:
             return None
         if i in self.costs:
             return self.costs[i]
+        if self.measured and a in "っッ":
+            return 1.5
         if a.isspace() or a in _CLOSE or b in _OPEN:
             return 0
-        if a in "的了和与在去到是就也都把被" or b in "看听说想要让给从向对但却又还再":
+        if b in "们們的吧啊吗嗎嘛呀呢啦哦" or (
+            b == "了" and (i + 1 == len(self.text) or self.text[i + 1] in _CLOSE)
+        ):
+            return 1.2
+        if self.cjk and (a == "一" or (i + 1 < len(self.text) and self.text[i + 1] in _PAUSE)):
+            return 0.75
+        if a in "们們的了和与在去到是就也都把被" or b in "看听说想要让给从向对但却又还再":
             return 0.08
         return 0.35
+
+    def weak_line(self, start, end):
+        if not self.cjk or self.content[end] - self.content[start] != 1:
+            return False
+        # A leading exclamation can stand alone. A final particle usually cannot.
+        first, last = self.units[start].start, self.units[end - 1].end
+        if self.text[last - 1] in "ー―—":
+            return False
+        return start > 0 or not any(c in "!?！？…‥" for c in self.text[first:last])
+
+    def break_quality(self, rows):
+        """Rank short dialogue layouts by isolated characters and unbroken clauses."""
+        if len(rows) < 2:
+            return 0, 0
+        weak = sum(self.weak_line(a, b) for a, b in rows)
+        pauses = sum(b in self.pauses for _, b in rows[:-1])
+        missed = min(len(self.pauses), len(rows) - 1) - pauses
+        return weak, missed + int(len(self.units) <= 5 and self.text[-1] not in "ー―—")
 
     def wrap(self, measure, widths, *, exact=False, emergency=False):
         """Find the minimum cost path through legal breaks, respecting hard newlines."""
@@ -175,6 +215,8 @@ class Paragraph:
                     slack = 1 - length / width
                     tail = (end == count or hard) and start and text[units[start - 1].start] not in "\r\n"
                     value = score + 1 + cost + slack**2 + (1.8 if tail and slack > 0.67 else 0)
+                    if self.weak_line(start, cut):
+                        value += 1.5
                     if end == count:
                         if (not exact or row == len(widths) - 1) and (best is None or value < best[0]):
                             best = value, (prev, start, cut)

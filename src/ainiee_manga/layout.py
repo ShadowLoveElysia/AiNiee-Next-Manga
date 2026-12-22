@@ -2,7 +2,7 @@
 
 from .errors import DomainError
 from .linebreak import structured
-from .typesetting import lettering
+from .typesetting import SourceTypography, lettering
 from .vision_models import balloons
 from .strips import plan_strips, iter_strips
 
@@ -138,13 +138,19 @@ def _profile(ink):
     """Measure typical line width, length and inter-line gap, discounting ruby and specks."""
     import numpy as np
 
-    present = ink.any(axis=0)
+    projection = ink.sum(axis=0)
+    # Koharu's profile threshold separates columns joined by a few edge pixels.
+    present = projection > projection.max() / 8
     edges = np.flatnonzero(np.diff(np.r_[False, present, False]))
     starts, ends = edges[::2], edges[1::2]
     widths = ends - starts
-    weights = np.add.reduceat(ink.sum(axis=0), starts)
+    weights = np.add.reduceat(projection * present, starts)
     order = widths.argsort()
-    typical = widths[order[np.searchsorted(weights[order].cumsum(), weights.sum() / 2)]]
+    # A second ink-weighted median over the broader runs discounts narrow kana.
+    for _ in range(2):
+        cumulative = weights[order].cumsum()
+        typical = widths[order[np.searchsorted(cumulative, cumulative[-1] / 2)]]
+        order = order[widths[order] >= typical]
     main = widths > max(1, typical / 2)
     starts, ends = starts[main], ends[main]
     if not len(starts):
@@ -157,8 +163,8 @@ def _profile(ink):
     return int(typical), float(np.median(lengths)), float(gap)
 
 
-def writing_direction(tile, support=None):
-    """Measure the ink before padding or fitting the translated text to a balloon."""
+def measure_source(tile, support=None):
+    """Read direction and character scale before removing the source lettering."""
     import numpy as np
 
     gray = np.asarray(tile.convert("L"))
@@ -166,20 +172,44 @@ def writing_direction(tile, support=None):
     if support is not None:
         ink &= np.asarray(support) > 0
     if not ink.any() or ink.mean() > 0.50:
-        return "auto"
+        return "auto", None
     ys, xs = np.where(ink)
     w, h = 1 + int(xs.max() - xs.min()), 1 + int(ys.max() - ys.min())
     cw, ch, cg = _profile(ink)
     rh, rw, rg = _profile(ink.T)
-    if cw and ch >= 3 * cw and cg > rg and cg >= 1.5 * rg:
-        return "vertical"
-    if rh and rw >= 3 * rh and rg > cg and rg >= 1.5 * cg:
-        return "horizontal"
-    if h >= w * 1.2:
-        return "vertical"
-    if w >= h * 1.2:
-        return "horizontal"
-    return "auto"
+    # In a short single column, a narrow ruby run can look like two long rows.
+    ruby = cg == 0 and h >= 1.2 * w and ch >= 1.8 * cw and 1.25 * cw <= w <= 1.8 * cw
+    if ruby or (cw and ch >= 3 * cw and cg > rg and cg >= 1.5 * rg):
+        direction = "vertical"
+    elif rh and rw >= 3 * rh and rg > cg and rg >= 1.5 * cg:
+        direction = "horizontal"
+    elif h >= w * 1.2:
+        direction = "vertical"
+    elif w >= h * 1.2:
+        direction = "horizontal"
+    else:
+        return "auto", None
+
+    width, length = (cw, ch) if direction == "vertical" else (rh, rw)
+    if support is None or length < 1.8 * width:
+        return direction, None
+    if width < 16:
+        # Several long, separate columns can establish a compact label's
+        # size even when its strokes are too thin to infer font weight.
+        if direction == "vertical" and width >= 10 and cg > 0 and ch >= 3 * width:
+            return direction, SourceTypography(16, False, cg / width)
+        return direction, None
+    # Twice the ink area divided by its perimeter estimates stroke thickness.
+    padded = np.pad(ink, 1)
+    edges = sum(np.count_nonzero(np.diff(padded, axis=axis)) for axis in (0, 1))
+    thickness = 2 * len(xs) / int(edges)
+    return direction, SourceTypography(
+        round(width * 1.1), thickness >= 0.085 * width + 0.55, cg / width if direction == "vertical" else 0
+    )
+
+
+def writing_direction(tile, support=None):
+    return measure_source(tile, support)[0]
 
 
 def _auto_direction(item, hint, language):
@@ -211,7 +241,7 @@ def _auto_direction(item, hint, language):
         return "horizontal"
 
 
-def fit(item, region, direction, preferred, size, hint="auto", *, language="", page_size=None):
+def fit(item, region, direction, preferred, size, hint="auto", *, language="", page_size=None, source=None):
     x, y, r, b = item.approx_bbox
     original = (x, y, r, b)
     balloon = None
@@ -219,13 +249,28 @@ def fit(item, region, direction, preferred, size, hint="auto", *, language="", p
         balloon, safe = region[:2]
         if len(region) > 3 or (safe[2] - safe[0]) * (safe[3] - safe[1]) >= 0.85 * (r - x) * (b - y):
             x, y, r, b = safe
+    style = item.layout
+    auto_dialogue = (
+        item.block_type == "dialogue"
+        and not item.locked
+        and not (style and (style.bounds or style.font_size))
+    )
+    if not auto_dialogue:
+        source = None
+    typical = max(14, round(size[0] / 39))
     if region and item.block_type == "dialogue":
         # A source block spanning several columns overestimates the original glyph size.
-        typical = max(14, round(size[0] / 39))
         preferred = max(round(0.85 * typical), min(preferred or typical, round(1.12 * typical)))
+        if source and source.size <= 1.85 * typical:
+            preferred = max(round(0.9 * typical), min(source.size, round(1.6 * typical)))
+        else:
+            source = None
+    else:
+        if source and hint == "vertical":
+            preferred = min(preferred or source.size, source.size, round(1.12 * typical))
+        source = None
     if page_size is not None:
         preferred = min(preferred or page_size, page_size)
-    style = item.layout
     if style:
         if style.bounds:
             x, y, r, b = style.bounds
@@ -238,7 +283,12 @@ def fit(item, region, direction, preferred, size, hint="auto", *, language="", p
     fixed = bool(style and style.font_size_mode == "fixed")
     manual = bool(style and style.bounds)
     options = dict(
-        spacing=style.spacing if style else 0, fixed=fixed, language=language, protected=(item.speaker,)
+        spacing=style.spacing if style else 0,
+        fixed=fixed,
+        language=language,
+        protected=(item.speaker,),
+        source=source,
+        balance=auto_dialogue,
     )
     bounds = x, y, r, b
     flow = "manual" if manual else "rectangle"
@@ -261,16 +311,20 @@ def fit(item, region, direction, preferred, size, hint="auto", *, language="", p
                 raise
     if alpha:
         flow = "contour"
-    if not alpha or alpha.info["font_size"] < (preferred or 180):
+    if not alpha or alpha.info["fit_size"] < (preferred or 180):
         try:
             rect = lettering(item.target_text, (r - x, b - y), direction, preferred, **options)
         except DomainError as exc:
             if not alpha or exc.code not in {"TEXT_OVERFLOW", "FIXED_SIZE_OVERFLOW"}:
                 raise
         else:
-            if not alpha or rect.info["font_size"] > alpha.info["font_size"]:
+            if not alpha or rect.info["fit_size"] > alpha.info["fit_size"]:
+                if alpha:
+                    alpha.close()
                 alpha = rect
                 flow = "manual" if manual else "rectangle"
+            else:
+                rect.close()
     if flow == "contour":
         bounds = balloon
     return (

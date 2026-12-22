@@ -1,10 +1,11 @@
 """Working-resolution ink removal and independent lettering layers, shared by preview and save."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from PIL import Image, ImageChops, ImageFilter
 from . import highres, repair
 from .errors import DomainError
-from .layout import fit, plan_areas, writing_direction
+from .layout import fit, measure_source, plan_areas
+from .typesetting import SourceTypography
 from .margins import keep, protect
 
 
@@ -13,6 +14,7 @@ class Paper:
     clean: Image.Image
     styles: dict
     areas: dict
+    sources: dict[str, SourceTypography] = field(default_factory=dict)
 
 
 def prepare(original, items, checkpoint, *, plate=None):
@@ -23,6 +25,7 @@ def prepare(original, items, checkpoint, *, plate=None):
     detected = repair.legacy_mask(original, instances) if plate is None and active else None
     clean = (original if plate is None else plate).copy()
     styles = {}
+    sources = {}
     area = 0
     for item in active:
         checkpoint()
@@ -36,7 +39,9 @@ def prepare(original, items, checkpoint, *, plate=None):
             raise DomainError("TEXT_OVERFLOW", "Adjust text regions")
         support = highres.support(instances, item.approx_bbox)
         with original.crop(item.approx_bbox) as tile:
-            orientation = writing_direction(tile, support)
+            orientation, source = measure_source(tile, support)
+            if source:
+                sources[item.item_id] = source
             if plate is None:
                 ink, em, textured, mask = _repair(
                     tile,
@@ -54,7 +59,7 @@ def prepare(original, items, checkpoint, *, plate=None):
             styles[item.item_id] = (ink, em, textured, orientation)
     protect(original, clean, items)
     areas = plan_areas(clean, original, active, checkpoint, instances=instances) if active else {}
-    return Paper(clean, styles, areas)
+    return Paper(clean, styles, areas, sources)
 
 
 def _line_boxes(alpha, x, y, stroke):
@@ -66,6 +71,22 @@ def _line_boxes(alpha, x, y, stroke):
             "ink": (x + a, y + b, x + r, y + d),
             "bounds": (x + a - stroke, y + b - stroke, x + r + stroke, y + d + stroke),
         }
+
+
+def _fit_item(paper, item, direction, language, page_size=None):
+    key = item.item_id
+    _, em, _, hint = paper.styles[key]
+    return fit(
+        item,
+        paper.areas.get(key),
+        direction,
+        em,
+        paper.clean.size,
+        hint,
+        language=language,
+        page_size=page_size,
+        source=paper.sources.get(key),
+    )
 
 
 def _dialogue_sizes(paper, items, direction, checkpoint, language):
@@ -85,10 +106,7 @@ def _dialogue_sizes(paper, items, direction, checkpoint, language):
     for item in eligible:
         checkpoint()
         key = item.item_id
-        _, em, _, hint = paper.styles[key]
-        _, alpha, record = fit(
-            item, paper.areas[key], direction, em, paper.clean.size, hint, language=language
-        )
+        _, alpha, record = _fit_item(paper, item, direction, language)
         alpha.close()
         sizes[key] = record["size"]
     typical = round(median(sizes.values()))
@@ -107,11 +125,9 @@ def lettering_layers(paper, items, direction, checkpoint, *, language=""):
         key = item.item_id
         if key not in paper.styles:
             continue
-        color, em, textured, hint = paper.styles[key]
+        color, _, textured, _ = paper.styles[key]
         region = paper.areas.get(key)
-        bounds, alpha, record = fit(
-            item, region, direction, em, paper.clean.size, hint, language=language, page_size=limits.get(key)
-        )
+        bounds, alpha, record = _fit_item(paper, item, direction, language, limits.get(key))
         total += alpha.width * alpha.height
         if total > paper.clean.width * paper.clean.height * 3:
             raise DomainError("TEXT_OVERFLOW", "Too much overlapping layout area")
