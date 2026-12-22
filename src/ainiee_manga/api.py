@@ -16,7 +16,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
-from . import __version__, hayai, local_ocr
+from . import __version__, hayai, local_ocr, vision_models
 from .assets import FORMATS, MAX_PAGE_PIXELS, MAX_UPLOAD_BYTES, upload_asset, verified_blob
 from .desk import WebExecution, desk_router
 from .errors import DomainError, validation_issues
@@ -130,9 +130,15 @@ def create_app(data_dir: Path, token: str, *, execution: WebExecution | None = N
     @app.get("/v1/capabilities", response_model=Capabilities)
     def capabilities():
         unavailable = {"status": "unsupported", "reason_key": "capabilities.not_implemented"}
+        local = {"status": "ready"} if local_ocr.available() else unavailable
+        try:
+            highres = local if vision_models._model(vision_models.HIGHRES) else unavailable
+        except DomainError:
+            highres = {"status": "unsupported", "reason_key": "errors.model_invalid"}
         return Capabilities(
             stages={
-                **{name: unavailable for name in ("detect", "inpaint")},
+                **{name: local for name in ("detect", "mask", "inpaint")},
+                vision_models.HIGHRES: highres,
                 "traditional": {"status": "ready"},
                 "hayai": {
                     "status": "ready" if local_ocr.available() and hayai.available() else "unsupported"

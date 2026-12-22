@@ -173,12 +173,13 @@ class Pipeline:
         return data["text"]
 
     def _local_transcript(self, page: Page) -> tuple[str, Transcript]:
-        from . import hayai, local_ocr
+        from . import hayai, information, local_ocr
         from .rendering import working
 
         from .vision_models import recognition_revision, device_snapshot
 
         mode = self.job.options.traditional
+        edge = information.edge_page(self.metadata, page.id)
         key = digest(
             [
                 "local-ocr-v2",
@@ -188,7 +189,7 @@ class Pipeline:
                 page.revision,
                 self.metadata.source_language,
                 mode.ocr,
-                recognition_revision(mode.ocr),
+                recognition_revision(mode.ocr, edge=edge),
                 self.job.options.recognition_target,
                 self.job.reviewed.model_dump() if self.job.reviewed else None,
             ]
@@ -209,6 +210,7 @@ class Pipeline:
                     self.metadata.source_language,
                     lambda: self.journal.checkpoint(self.job),
                     detect_blocks=self.job.options.traditional.ocr == "hayai",
+                    edge=edge,
                     read_crop={"hayai": hayai.read_crop, "cloud_ocr": self._read_crop}.get(
                         self.job.options.traditional.ocr
                     ),

@@ -1,6 +1,7 @@
 """Compute conservative inscribed areas independently of the ink-removal mask."""
 
 from .errors import DomainError
+from .linebreak import structured
 from .typesetting import lettering
 from .vision_models import balloons
 from .strips import plan_strips, iter_strips
@@ -57,34 +58,69 @@ def _inscribed(mask, anchor, corners, paper):
     return tuple(v + corners[i % 2] for i, v in enumerate(best[1])), safe
 
 
-def plan_areas(clean, original, items, checkpoint):
+def _balloons(original, checkpoint, instances):
+    import numpy as np
     from .vision_models import _model
 
-    if not _model("bubble-seg"):
-        return {}
+    if instances is not None:
+        for it in instances:
+            if it.role == "bubble":
+                yield it.bounds, np.asarray(it.mask), (0, original.height)
+    elif _model("bubble-seg"):
+        strips = plan_strips(original, max_height=2048, overlap=128)
+        for part, tile in zip(strips, iter_strips(original, strips), strict=True):
+            checkpoint()
+            with tile:
+                regions = balloons(tile)
+            for (x, y, r, b), mask in regions:
+                yield (x, y + part.top, r, b + part.top), mask, (part.keep_top, part.keep_bottom)
+
+
+def _rooms(outer, mask, selected):
+    """Split shared balloons only along gaps that keep both source boxes intact."""
+    if len(selected) == 1:
+        yield outer, mask, selected[0]
+    elif 1 < len(selected) <= 12:
+        cuts = []
+        for axis in (0, 1):
+            ordered = sorted(selected, key=lambda row: row[0].approx_bbox[axis])
+            end = 0
+            for i in range(1, len(ordered)):
+                end = max(end, ordered[i - 1][0].approx_bbox[axis + 2])
+                start = ordered[i][0].approx_bbox[axis]
+                if start >= end:
+                    cuts.append((start - end, axis, (end + start) // 2, ordered[:i], ordered[i:]))
+        if cuts:
+            _, axis, cut, first, second = max(cuts, key=lambda c: c[0])
+            x, y, r, b = outer
+            if axis:
+                yield from _rooms((x, y, r, cut), mask[: cut - y], first)
+                yield from _rooms((x, cut, r, b), mask[cut - y :], second)
+            else:
+                yield from _rooms((x, y, cut, b), mask[:, : cut - x], first)
+                yield from _rooms((cut, y, r, b), mask[:, cut - x :], second)
+
+
+def plan_areas(clean, original, items, checkpoint, *, instances=None):
     areas = {}
-    centers = {
-        it.item_id: (
-            (it.approx_bbox[0] + it.approx_bbox[2]) // 2,
-            (it.approx_bbox[1] + it.approx_bbox[3]) // 2,
-        )
-        for it in items
-    }
-    strips = plan_strips(original, max_height=2048, overlap=128)
-    for part, tile in zip(strips, iter_strips(original, strips), strict=True):
-        checkpoint()
-        with tile:
-            regions = balloons(tile)
-        for (x, y, r, b), mask in regions:
-            outer = (x, y + part.top, r, b + part.top)
-            selected = [(key, cx, cy) for key, (cx, cy) in centers.items() if _contains(outer, cx, cy)]
-            if len(selected) != 1:
+    centers = []
+    for it in items:
+        x, y, r, b = it.approx_bbox
+        centers.append((it, (x + r) // 2, (y + b) // 2))
+    for bounds, shape, (start, end) in _balloons(original, checkpoint, instances):
+        selected = [
+            (it, cx, cy)
+            for it, cx, cy in centers
+            if _contains(bounds, cx, cy) and shape[cy - bounds[1], cx - bounds[0]]
+        ]
+        for outer, mask, (item, cx, cy) in _rooms(bounds, shape, selected):
+            checkpoint()
+            key = item.item_id
+            if key in areas or not start <= cy < end:
                 continue
-            key, cx, cy = selected[0]
-            if key in areas or not part.keep_top <= cy < part.keep_bottom:
-                continue
+            x, y = outer[:2]
             with clean.crop(outer) as paper:
-                inside = _inscribed(mask, (cx - x, cy - outer[1]), outer, paper)
+                inside = _inscribed(mask, (cx - x, cy - y), outer, paper)
             if inside:
                 import cv2
 
@@ -93,37 +129,55 @@ def plan_areas(clean, original, items, checkpoint):
                 if contours:
                     curve = max(contours, key=cv2.contourArea)
                     simplified = cv2.approxPolyDP(curve, max(1, cv2.arcLength(curve, True) * 0.006), True)
-                    outline = [(int(a) + x, int(b) + outer[1]) for a, b in simplified.reshape(-1, 2)[:160]]
+                    outline = [(int(a) + x, int(b) + y) for a, b in simplified.reshape(-1, 2)[:160]]
                 areas[key] = (outer, inside[0], outline, inside[1])
     return areas
 
 
-def writing_direction(tile):
-    """Read inter-column gutters in the source, before the balloon changes aspect ratio."""
+def _profile(ink):
+    """Measure typical line width, length and inter-line gap, discounting ruby and specks."""
+    import numpy as np
+
+    present = ink.any(axis=0)
+    edges = np.flatnonzero(np.diff(np.r_[False, present, False]))
+    starts, ends = edges[::2], edges[1::2]
+    widths = ends - starts
+    weights = np.add.reduceat(ink.sum(axis=0), starts)
+    order = widths.argsort()
+    typical = widths[order[np.searchsorted(weights[order].cumsum(), weights.sum() / 2)]]
+    main = widths > max(1, typical / 2)
+    starts, ends = starts[main], ends[main]
+    if not len(starts):
+        return 0, 0, 0
+    lengths = []
+    for a, b in zip(starts, ends, strict=True):
+        positions = np.flatnonzero(ink[:, a:b].any(axis=1))
+        lengths.append(positions[-1] - positions[0] + 1)
+    gap = np.median(starts[1:] - ends[:-1]) if len(starts) > 1 else 0
+    return int(typical), float(np.median(lengths)), float(gap)
+
+
+def writing_direction(tile, support=None):
+    """Measure the ink before padding or fitting the translated text to a balloon."""
     import numpy as np
 
     gray = np.asarray(tile.convert("L"))
-    dark = np.median(gray) < 125
-    ink = gray > 178 if dark else gray < 155
-    if not ink.any() or ink.mean() > 0.48:
+    ink = gray > 178 if np.median(gray) < 125 else gray < 155
+    if support is not None:
+        ink &= np.asarray(support) > 0
+    if not ink.any() or ink.mean() > 0.50:
         return "auto"
     ys, xs = np.where(ink)
     w, h = 1 + int(xs.max() - xs.min()), 1 + int(ys.max() - ys.min())
-    if h >= w * 1.32:
+    cw, ch, cg = _profile(ink)
+    rh, rw, rg = _profile(ink.T)
+    if cw and ch >= 3 * cw and cg > rg and cg >= 1.5 * rg:
         return "vertical"
-    if w >= h * 1.55:
+    if rh and rw >= 3 * rh and rg > cg and rg >= 1.5 * cg:
         return "horizontal"
-
-    def bands(axis):
-        present = ink.any(axis=axis)
-        edges = np.flatnonzero(np.diff(np.r_[False, present, False]))
-        widths = edges[1::2] - edges[::2]
-        return int((widths >= max(5, min(w, h) // 11)).sum())
-
-    cols, rows = bands(0), bands(1)
-    if 1 < cols < rows and h >= w * 0.78:
+    if h >= w * 1.2:
         return "vertical"
-    if 1 < rows < cols and w >= h * 0.78:
+    if w >= h * 1.2:
         return "horizontal"
     return "auto"
 
@@ -135,6 +189,12 @@ def _auto_direction(item, hint, language):
     letters = [c for c in item.target_text if c.isalnum()]
     cjk = sum(east_asian_width(c) in "WF" for c in letters)
     target = language.casefold().replace("_", "-").split("-")[0]
+    if (
+        structured(item.target_text)
+        or structured(item.source_text)
+        or (item.block_type == "narration" and item.source_text.count("\n") >= 2)
+    ):
+        return "horizontal"
     if target in {"ko", "korean", "한국어", "韩语", "韓語", "en", "english", "英语", "英語"}:
         return "horizontal"
     elif (
@@ -151,7 +211,7 @@ def _auto_direction(item, hint, language):
         return "horizontal"
 
 
-def fit(item, region, direction, preferred, size, hint="auto", *, language=""):
+def fit(item, region, direction, preferred, size, hint="auto", *, language="", page_size=None):
     x, y, r, b = item.approx_bbox
     original = (x, y, r, b)
     balloon = None
@@ -163,6 +223,8 @@ def fit(item, region, direction, preferred, size, hint="auto", *, language=""):
         # A source block spanning several columns overestimates the original glyph size.
         typical = max(14, round(size[0] / 39))
         preferred = max(round(0.85 * typical), min(preferred or typical, round(1.12 * typical)))
+    if page_size is not None:
+        preferred = min(preferred or page_size, page_size)
     style = item.layout
     if style:
         if style.bounds:

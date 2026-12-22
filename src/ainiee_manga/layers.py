@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from PIL import Image, ImageChops, ImageFilter
-from . import vision_models
+from . import highres, repair
 from .errors import DomainError
 from .layout import fit, plan_areas, writing_direction
 from .margins import keep, protect
@@ -19,9 +19,8 @@ def prepare(original, items, checkpoint, *, plate=None):
     from .traditional import _ink_style, _repair
 
     active = [item for item in items if not keep(item, original.size)]
-    detected = None
-    if plate is None and active and vision_models._model("ctd") and original.height <= 2048:
-        _, detected = vision_models.text_regions(original)
+    instances = highres.detect(original, checkpoint) if active else None
+    detected = repair.legacy_mask(original, instances) if plate is None and active else None
     clean = (original if plate is None else plate).copy()
     styles = {}
     area = 0
@@ -35,17 +34,26 @@ def prepare(original, items, checkpoint, *, plate=None):
             or area > original.width * original.height * 2
         ):
             raise DomainError("TEXT_OVERFLOW", "Adjust text regions")
-        with (clean if plate is None else original).crop(item.approx_bbox) as tile:
-            orientation = writing_direction(tile)
+        support = highres.support(instances, item.approx_bbox)
+        with original.crop(item.approx_bbox) as tile:
+            orientation = writing_direction(tile, support)
             if plate is None:
-                ink, em, textured = _repair(tile, original, item.approx_bbox, detected)
-                clean.paste(tile, (x, y))
+                ink, em, textured, mask = _repair(
+                    tile,
+                    original,
+                    item.approx_bbox,
+                    detected,
+                    support=support,
+                    checkpoint=checkpoint,
+                    panel=highres.panel_for(instances, item.approx_bbox),
+                )
+                clean.paste(tile, (x, y), mask)
             else:
                 ink, em, solid, _, _ = _ink_style(tile)
                 textured = not solid
             styles[item.item_id] = (ink, em, textured, orientation)
     protect(original, clean, items)
-    areas = plan_areas(clean, original, active, checkpoint) if active else {}
+    areas = plan_areas(clean, original, active, checkpoint, instances=instances) if active else {}
     return Paper(clean, styles, areas)
 
 
@@ -60,7 +68,35 @@ def _line_boxes(alpha, x, y, stroke):
         }
 
 
+def _dialogue_sizes(paper, items, direction, checkpoint, language):
+    from statistics import median
+
+    eligible = [
+        it
+        for it in items
+        if it.item_id in paper.areas
+        and it.block_type == "dialogue"
+        and not it.locked
+        and not (it.layout and (it.layout.bounds or it.layout.font_size))
+    ]
+    if len(eligible) < 3:
+        return {}
+    sizes = {}
+    for item in eligible:
+        checkpoint()
+        key = item.item_id
+        _, em, _, hint = paper.styles[key]
+        _, alpha, record = fit(
+            item, paper.areas[key], direction, em, paper.clean.size, hint, language=language
+        )
+        alpha.close()
+        sizes[key] = record["size"]
+    typical = round(median(sizes.values()))
+    return {key: typical for key, size in sizes.items() if typical < size <= 1.3 * typical}
+
+
 def lettering_layers(paper, items, direction, checkpoint, *, language=""):
+    limits = _dialogue_sizes(paper, items, direction, checkpoint, language)
     occupied = Image.new("L", paper.clean.size)
     protected = [item.approx_bbox for item in items if item.item_id not in paper.styles]
     for box in protected:
@@ -73,7 +109,9 @@ def lettering_layers(paper, items, direction, checkpoint, *, language=""):
             continue
         color, em, textured, hint = paper.styles[key]
         region = paper.areas.get(key)
-        bounds, alpha, record = fit(item, region, direction, em, paper.clean.size, hint, language=language)
+        bounds, alpha, record = fit(
+            item, region, direction, em, paper.clean.size, hint, language=language, page_size=limits.get(key)
+        )
         total += alpha.width * alpha.height
         if total > paper.clean.width * paper.clean.height * 3:
             raise DomainError("TEXT_OVERFLOW", "Too much overlapping layout area")

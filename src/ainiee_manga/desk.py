@@ -12,11 +12,12 @@ from fastapi import APIRouter
 from fastapi.responses import FileResponse
 from pydantic import Field
 
-from . import local_ocr
+from . import information, local_ocr
 from .errors import DomainError
 from .export import export_volume
 from .host import HostTranslator
 from .jobs import Journal, Traditional, exclusive
+from .local_stages import ProjectSnapshot, local_router
 from .mode_cli import start_run
 from .preview import Draft, preview, save
 from .models import (
@@ -36,10 +37,6 @@ from .planning import Transcript, bind_observations
 from .providers import VisionService, require_credentials
 from .rendering import working
 from .store import ProjectStore, Store
-
-
-class ProjectSnapshot(Model):
-    expected_cursor: str = Field(min_length=1, max_length=320)
 
 
 class PreviewRequest(ProjectSnapshot):
@@ -216,6 +213,7 @@ def _execute(
 
 def desk_router(store: Store, execution: WebExecution | None):
     router = APIRouter(prefix="/v1/projects/{project_id}")
+    router.include_router(local_router(store))
 
     @router.post("/pages/{page_id}/preview")
     def preview_layers(project_id: str, page_id: str, body: Draft):
@@ -289,6 +287,7 @@ def desk_router(store: Store, execution: WebExecution | None):
                     snapshot.project.source_language,
                     detect_blocks=body.ocr == "hayai",
                     read_crop=read_crop if body.ocr == "hayai" else None,
+                    edge=information.edge_page(snapshot.project, page_id),
                 )
             if (
                 project.page(page_id).revision != page.revision

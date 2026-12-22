@@ -13,10 +13,25 @@ from PIL import Image
 from .errors import DomainError
 
 _LOCK = RLock()
-_FILES = {"ctd": "comic-text-detector.onnx", "bubble-seg": "model_dynamic.onnx", "lama": "lama_fp32.onnx"}
+HIGHRES = "koharu_layout_highres"
+_FILES = {
+    HIGHRES: "model.onnx",
+    "ctd": "comic-text-detector.onnx",
+    "bubble-seg": "model_dynamic.onnx",
+    "lama": "lama_fp32.onnx",
+}
+
+
+def model_enabled(key):
+    enabled = os.environ.get("AINIEE_MANGA_ENABLED_MODELS")
+    return (enabled is None or key in enabled.split(",")) and (
+        key != HIGHRES or os.environ.get("AINIEE_MANGA_HIGHRES") != "0"
+    )
 
 
 def _model(key):
+    if not model_enabled(key):
+        return None
     home = Path(os.environ.get("AINIEE_MANGA_HOME") or Path.home() / ".ainiee-next/manga")
     folder = home / "models" / key
     receipt = folder / "active.json"
@@ -70,6 +85,8 @@ def note_device(name, active, fallback=False):
     label = "CUDA" if "CUDAExecutionProvider" in active else "CPU"
     if label == "CPU" and fallback:
         label = "CPU_FALLBACK" if fallback is True else "CPU_UNAVAILABLE"
+    if name == _FILES[HIGHRES]:
+        name = "HighRes"
     _observed.devices = {**getattr(_observed, "devices", {}), name: label}
 
 
@@ -81,7 +98,7 @@ def reset_devices():
     _observed.devices = {}
 
 
-def recognition_revision(ocr):
+def recognition_revision(ocr, *, edge=False):
     from . import hayai
     from importlib.metadata import version, PackageNotFoundError
 
@@ -90,12 +107,18 @@ def recognition_revision(ocr):
     except PackageNotFoundError:
         package = None
     paths = [Path(os.environ["AINIEE_MANGA_REC_MODEL"])] if os.environ.get("AINIEE_MANGA_REC_MODEL") else []
+    revisions = []
     if ocr == "hayai":
         paths.extend(hayai._MODEL.glob("*"))
-        ctd = _model("ctd")
-        if ctd:
-            paths.append(ctd)
+        detector = _model(HIGHRES)
+        if detector:
+            revisions.extend(["highres-lines", edge])
+        else:
+            detector = _model("ctd")
+        if detector:
+            paths.append(detector)
     return [
+        *revisions,
         package,
         [(str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns) for p in sorted(paths) if p.is_file()],
     ]
@@ -214,25 +237,31 @@ def balloons(image):
     return results
 
 
-def inpaint(original, box, pixels):
+def inpaint(original, box, pixels, *, panel=None):
     path = _model("lama")
     if path is None:
         return None
     import numpy as np
 
     x, y, r, b = box
-    pad = min(160, max(32, (r - x + b - y) // 3))
-    area = max(0, x - pad), max(0, y - pad), min(original.width, r + pad), min(original.height, b + pad)
-    frame = original.crop(area).convert("RGB")
+    left, top, right, bottom = panel or (0, 0, *original.size)
+    pad_x, pad_y = max(16, (512 - (r - x)) // 2), max(16, (512 - (b - y)) // 2)
+    area = max(left, x - pad_x), max(top, y - pad_y), min(right, r + pad_x), min(bottom, b + pad_y)
+    with original.crop(area) as crop:
+        rgb = np.asarray(crop.convert("RGB"))
+    side = max(512, *rgb.shape[:2])
+    if side > 4096:
+        raise DomainError("BACKGROUND_COMPLEX", "Split this large repair into smaller regions", 422)
+    frame = Image.fromarray(
+        np.pad(rgb, ((0, side - rgb.shape[0]), (0, side - rgb.shape[1]), (0, 0)), mode="reflect")
+    )
     pos = x - area[0], y - area[1]
     mask = Image.new("L", frame.size)
     mask.paste(Image.fromarray(pixels), pos)
 
     def prepare(inputs):
         rgb = np.asarray(frame.resize((512, 512)), dtype=np.float32).transpose(2, 0, 1)[None] / 255
-        alpha = (
-            np.asarray(mask.resize((512, 512), Image.Resampling.NEAREST), dtype=np.float32)[None, None] / 255
-        )
+        alpha = (np.asarray(mask.resize((512, 512), Image.Resampling.BOX)) > 0).astype(np.float32)[None, None]
         return {
             node.name: alpha if "mask" in node.name.lower() or node.shape[1] == 1 else rgb for node in inputs
         }

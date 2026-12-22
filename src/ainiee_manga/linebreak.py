@@ -14,6 +14,20 @@ _KEEP = re.compile(
     re.UNICODE,
 )
 _LATIN = re.compile(r"[A-Za-z]+|[0-9０-９]+|[!?！？]{2}")
+_VALUE = re.compile(
+    r"\d+(?:[.,]\d+)*(?:[ \t]*[/／][ \t]*\d+)?[％%]?"
+    r"(?:[ \t]*[(（][+＋−-]?\d+[％%]?[)）])?"
+)
+_FIELD = re.compile(r"(?<![^\s/／])[^\s\d:：/／，。、]{1,10}[：:][ \t]*")
+_RANK = re.compile(r"[(（][A-Za-z]{1,3}[+＋-]?[级級]?[)）]")
+
+
+def structured(text):
+    """Recognize lists of attributes or ranks without depending on the translated labels."""
+    fields = len(_FIELD.findall(text))
+    return (fields >= 2 and (len(_VALUE.findall(text)) >= 2 or "\n" in text)) or (
+        len(_RANK.findall(text)) >= 2 and (fields > 0 or "/" in text or "／" in text)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,10 +93,18 @@ def _costs(text, protected):
             for i in range(match.start() + 1, match.end()):
                 if all(ord(c) < 0x2E80 or "\uac00" <= c <= "\ud7a3" for c in text[i - 1 : i + 1]):
                     costs[i] = 60
+    if structured(text):
+        for match in _RANK.finditer(text):
+            costs.update(dict.fromkeys(range(match.start(), match.end()), 80))
+        for match in _FIELD.finditer(text):
+            costs.update(dict.fromkeys(range(match.start() + 1, match.end() + 1), 80))
     for token in protected:
         if token:
             for match in re.finditer(re.escape(token), text):
                 costs.update(dict.fromkeys(range(match.start() + 1, match.end()), 80))
+    for match in _VALUE.finditer(text):
+        if any(c in match[0] for c in "/／(（"):
+            costs.update(dict.fromkeys(range(match.start() + 1, match.end()), 90))
     return costs
 
 
@@ -92,6 +114,12 @@ class Paragraph:
         self.units = list(_units(text, vertical))
         self.costs = _costs(text, protected)
         self.vertical = vertical
+        self.fields = set()
+        if not vertical and structured(text):
+            for match in _FIELD.finditer(text):
+                if _VALUE.match(text, match.end()):
+                    self.fields.add(match.start())
+        self.split_fields = len(self.fields) >= 2 and "\n" not in text and "\r" not in text
         self.penalties = [None] + [self.penalty(i) for i in range(1, len(self.units) + 1)]
 
     def penalty(self, end):
@@ -142,7 +170,7 @@ class Paragraph:
                         ):
                             continue
                     cost = 0 if hard else self.penalties[end]
-                    if cost is None or (cost >= 60 and not emergency):
+                    if cost is None or cost >= 90 or (cost >= 60 and not emergency):
                         continue
                     slack = 1 - length / width
                     tail = (end == count or hard) and start and text[units[start - 1].start] not in "\r\n"
@@ -154,7 +182,9 @@ class Paragraph:
                         nxt = end + int(hard)
                         if nxt not in following or value < following[nxt][0]:
                             following[nxt] = value, (prev, start, cut)
-                    if hard:
+                    if hard or (
+                        self.split_fields and start < end < count and units[end].start in self.fields
+                    ):
                         break
             # Bound per-keystroke work for unusually long, unbroken input.
             beam = 8 if count > 320 else 48

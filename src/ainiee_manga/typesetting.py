@@ -217,7 +217,11 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
             left, t, r, bot = font.getbbox(chunk)
             if r - left > space or t + baseline < 0 or bot + baseline > step:
                 return None
-            x, y = along + (space - r + left) // 2, cross
+            if len(paragraph.fields) >= 2 and space >= tallest:
+                x = along + (space - max(r - left, round(tallest))) // 2
+            else:
+                x = along + (space - r + left) // 2
+            y = cross
             strip = Image.new("L", (r - left, step))
             ImageDraw.Draw(strip).text((-left, baseline), chunk, fill=255, font=font)
         if not (0 <= x <= bounds[0] - strip.width and 0 <= y <= bounds[1] - strip.height):

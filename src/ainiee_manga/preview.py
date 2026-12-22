@@ -14,7 +14,7 @@ from .models import SetScript, Model, PageScript, Revision, Id
 from .planning import stale_pages, validate_positions
 from .rendering import working, _png
 from .review import _validated_script
-from .vision_models import _model
+from .vision_models import HIGHRES, _model
 
 _lock = Lock()
 
@@ -59,7 +59,7 @@ def _paper(project, page, items):
             ),
             None,
         )
-    versions = tuple(str(_model(k)) for k in ("ctd", "bubble-seg", "lama"))
+    versions = tuple(str(_model(k)) for k in (HIGHRES, "ctd", "bubble-seg", "lama"))
     key = digest([page.source.id, geometry, versions, plate_id])
     with _lock:
         cache_key = (project.root, key)

@@ -248,6 +248,25 @@ def _regions(
     return _reading_order(_vertical_groups(lines), language)
 
 
+def _read_rows(image, rows, read_crop, checkpoint):
+    from PIL import ImageOps, ImageStat
+
+    lines = []
+    for box in rows:
+        if checkpoint:
+            checkpoint()
+        with image.crop(box) as crop:
+            # Give tightly cut strokes a quiet border without borrowing ink from adjacent lines.
+            margin = min(6, max(2, round(crop.height * 0.10)))
+            color = tuple(ImageStat.Stat(crop).median)
+            with ImageOps.expand(crop, margin, fill=color) as padded:
+                text = read_crop(padded).strip()
+        if not text:
+            return ""
+        lines.append(text)
+    return "\n".join(lines)
+
+
 def recognize(
     image: Image.Image,
     language: str,
@@ -256,15 +275,32 @@ def recognize(
     read_crop: Callable[[Image.Image], str] | None = None,
     for_layout: bool = True,
     detect_blocks: bool = False,
+    edge: bool = False,
 ) -> VisionPage:
     items = []
-    for box, text in _regions(
-        image, language, checkpoint, regions_only=read_crop is not None, detect_blocks=detect_blocks
-    ):
+    instances = None
+    if detect_blocks and read_crop is not None:
+        from . import highres, information
+
+        instances = information.inspect(image, language, checkpoint, edge=edge)
+    if instances is None:
+        blocks = _regions(
+            image, language, checkpoint, regions_only=read_crop is not None, detect_blocks=detect_blocks
+        )
+        row_map = {}
+    else:
+        blocks = highres.ordered_blocks(instances, language)
+        row_map = {it.bounds: it.lines for it in instances if it.lines}
+        if len(blocks) > 1000:
+            raise DomainError("OCR_LIMIT", "Too many text regions", 422)
+    for box, text in blocks:
         mark = peripheral(box, image.size, text) or _margin_label(image, box, text)
-        if for_layout and not mark:
+        lines = row_map.get(box)
+        if for_layout and not mark and not lines:
             box = _adjacent_punctuation(image, box)
-        if read_crop is not None:
+        if lines and not mark:
+            text = _read_rows(image, lines, read_crop, checkpoint)
+        if read_crop is not None and not text:
             if checkpoint:
                 checkpoint()
             if box == (0, 0, image.width, image.height):
@@ -288,9 +324,15 @@ def recognize(
         if len(text) > 16384:
             raise DomainError("OCR_LIMIT", "Text block too long", 422)
         mark = mark or peripheral(box, image.size, text)
-        if for_layout and not mark:
+        if for_layout and not mark and not lines:
             box = _lettering_area(image, box)
         items.append(
-            Observation(reading_order=len(items) + 1, approx_bbox=box, source_text=text, is_mark=mark)
+            Observation(
+                reading_order=len(items) + 1,
+                approx_bbox=box,
+                source_text=text,
+                is_mark=mark,
+                block_type="narration" if lines else "dialogue",
+            )
         )
     return VisionPage(has_text=bool(items), items=items)

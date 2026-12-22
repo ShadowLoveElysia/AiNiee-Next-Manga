@@ -21,6 +21,10 @@ _LOCK = Lock()
 
 
 def available():
+    from .vision_models import model_enabled
+
+    if not model_enabled("hayai"):
+        return False
     package = (_SITE / "hayai_onnx.py").is_file() or find_spec("hayai_ocr") is not None
     required = (
         "hayai_prefill_int8.onnx",

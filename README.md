@@ -60,6 +60,24 @@ $first = $volume.pages[0]
 
 传统排版参考 [Koharu 0.123.1](https://github.com/koharu-rs/koharu/tree/5bf92bb705caf2ee2e0c51e7f52d6b13d3bfff6d) 的整段断行、竖排混排和气泡分行思路，使用本地字体测量和现有分割蒙版独立实现。竖排从右向左齐头，短数字和成对问叹号可合占一格。缺少可靠气泡轮廓时退回矩形，保留人工检查和调整入口。
 
+**HighRes** 是来自 [Koharu](https://github.com/koharu-rs/koharu) 的高分辨率漫画版面检测模型。使用支持 HighRes 的扩展时，可在漫画工作台的模型列表中单独安装 [HighRes](https://huggingface.co/erdeneetemp/koharu-layout-highres-onnx)（ONNX，约 175 MB，Apache-2.0），再选本地 Hayai。常用模型包保持不变。命令行和 API 仍使用标识 `koharu_layout_highres`。未安装或启动前设置 `AINIEE_MANGA_HIGHRES=0` 时，Hayai 沿用 RapidOCR 和可选 CTD 的检测方式。已安装的权重校验失败时请重新校验模型。CPU 运行高分辨率模型较慢，推荐有足够显存时使用。
+
+普通对白按分格、气泡、文字块处理，拟声词只列为检测结果。工程首页、末页和有较大气泡外文字块的页面会用本地 RapidOCR 复核横向行框。连续至少三行且间距稳定时，Hayai 逐行识别，结果保留换行并归入同一文字块。此处借鉴 [MTU 的分行检测](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/detection/default.py)，采用现有识别组件。不会因此启用云端识图。属性列表优先横排，组合数值、加成和等级标记尽量保持完整。手动方向、字号和排字区优先。
+
+清字和排版共用检测结果。清字优先填纯色或延续网点，复杂背景按遮罩连通块取原图上下文，局部插值或使用已安装的 LaMa，仅回贴遮罩内像素。共用气泡的文字块有明确空隙时分配独立排字区。至少三处自动对白有安全区时，参考实测可容字号中位数协调接近的字号。已有候选的清字底图仍按原有条件复用。
+
+### 本地分步预览
+
+查看 `GET /v1/capabilities` 的 `stages`。以下均为工程下的 `POST /v1/projects/{project_id}/pages/{page_id}/...`，要求原有 Bearer 鉴权。请求使用最新工程快照的 `expected_cursor` 和页面的 `expected_revision`。冲突返回 409。操作不修改台词、候选或修订号，也不调用图像服务。
+
+| 路径尾段 | 额外参数 | 返回 |
+| --- | --- | --- |
+| `detect` | 无 | 检测器、区域类型、工作图坐标、文字方向、阅读顺序和可用的复核行框。补充行框没有 HighRes 置信度 |
+| `mask` | `bounds`、可选 `mask_dilation_offset` | 局部二值遮罩 `mask_png` 和修补方式 |
+| `inpaint` | 同上 | 同一遮罩、局部底图 `image_png` 和各块实际方法 `methods` |
+
+图片字段是 Base64 PNG。坐标为左、上、右、下，右下不含。矩形最小 9 × 9，最多 800 万像素，避开锁定、保留原文和标记区域。偏移为 0 到 100 的整数，默认 10。HighRes 遮罩采用 [MTU 的简化扩张思路](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/mask_refinement/text_mask_utils.py#L476-L524)，偏移 10 对应一次 3 × 3 椭圆膨胀，再做一次基础 3 × 3 膨胀。偏移 0 只保留基础膨胀。自定义偏移只作用于本次预览。
+
 排版设计调研参考了 [Koharu](https://github.com/koharu-rs/koharu) 的文字、气泡与修补分层，[Manga Translator UI](https://github.com/hgmzhn/manga-translator-ui/blob/main/doc/SETTINGS.md) 的排版参数分组，[BallonsTranslator](https://github.com/dmMaze/BallonsTranslator/blob/dev/README_EN.md) 的气泡区域排版与样式编辑，以及 [Saber Translator](https://github.com/MashiroSaber03/Saber-Translator) 的单气泡调整与批量样式应用。以上为交互和流程参考。
 
 - [Comic Text Detector](https://github.com/dmMaze/comic-text-detector) 与 [CTD ONNX 权重](https://huggingface.co/mayocream/comic-text-detector-onnx) 用于补充本地文字定位和约束修补蒙版。

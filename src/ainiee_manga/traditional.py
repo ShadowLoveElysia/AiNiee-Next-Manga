@@ -2,14 +2,14 @@
 
 from io import BytesIO
 
-from PIL import Image, ImageFilter, ImageStat
+from PIL import Image, ImageStat
 
 from . import local_ocr
 from .assets import ingest_asset
 from .errors import DomainError
 from .quality import assess
 from .rendering import _png, _register, working
-from . import vision_models
+from . import repair
 
 
 def _screen_tone(original, box):
@@ -75,43 +75,10 @@ def _ink_style(tile):
     return ink, em, solid, paper, mask
 
 
-def _repair(tile, original, box, detected=None):
-    ink, em, solid, paper, mask = _ink_style(tile)
-    light = ink == 0
-    mask = mask.filter(ImageFilter.MaxFilter(5 if solid else 3))
-    if solid:
-        tile.paste(paper, (0, 0, *tile.size), mask)
-        return ink, em, False
-    try:
-        import cv2
-        import numpy as np
-    except ImportError as exc:
-        raise DomainError("BACKGROUND_COMPLEX", "OpenCV is required for textured backgrounds") from exc
-    # Threshold before dilation. Halftone dots otherwise join the glyphs into a single component.
-    gray = np.array(tile.convert("L"))
-    limit = int(np.median(gray))
-    ink_mask = (gray < min(145, limit - 65)) if light else (gray > max(110, limit + 65))
-    pixels = ink_mask.astype(np.uint8) * 255
-    if detected is not None:
-        support = cv2.dilate(np.array(detected.crop(box)), np.ones((5, 5), np.uint8))
-        refined = cv2.bitwise_and(pixels, support)
-        if refined.sum() >= 0.85 * pixels.sum():
-            pixels = refined
-    if not pixels.any() or ink_mask.mean() > 0.48:
-        raise DomainError("BACKGROUND_COMPLEX", "Review the text area before inpainting")
-    tone = _screen_tone(original, box) if light else None
-    if tone is not None:
-        halo = cv2.dilate(pixels, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
-        tile.paste(Image.fromarray(tone), (0, 0), Image.fromarray(halo))
-        return ink, em, True
-    pixels = cv2.dilate(pixels, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-    if (pixels > 0).mean() > 0.86:
-        raise DomainError("BACKGROUND_COMPLEX", "Not enough surrounding paper")
-    result = vision_models.inpaint(original, box, pixels)
-    if result is None:
-        result = Image.fromarray(cv2.inpaint(np.array(tile.convert("RGB")), pixels, 3, cv2.INPAINT_TELEA))
-    tile.paste(result, (0, 0), Image.fromarray(pixels))
-    return ink, em, True
+def _repair(tile, original, box, detected=None, *, support=None, checkpoint=lambda: None, panel=None):
+    removal = repair.plan(tile, original, box, detected, support=support)
+    repair.apply(tile, original, box, removal, checkpoint, panel=panel)
+    return removal.ink, removal.em, removal.mode != "solid", removal.mask
 
 
 def compose_page(original, items, direction, checkpoint, *, plan=None, language=""):
