@@ -306,6 +306,7 @@ def fit(
         punctuation=lettering_options.punctuation if lettering_options and auto_dialogue else "original",
         bundled=lettering_options is not None,
         source=source,
+        source_text=item.source_text if auto_dialogue else None,
         balance=auto_dialogue,
     )
     bounds = x, y, r, b

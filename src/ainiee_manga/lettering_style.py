@@ -5,6 +5,9 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
+# At small sizes a heavier face tends to close the counters of dense characters.
+_BOLD_BODY_MIN = 24
+
 
 def handwritten_ink(gray, ink):
     """Look for strokes that cluster near, but not exactly on, the writing axes."""
@@ -35,11 +38,14 @@ def text_style(item, source, options=None):
         return "title"
     if item.block_type == "sfx":
         return "effect"
+    shout = re.search(r"大喊|怒吼|喊叫|shout|yell", tone)
+    emphatic = shout or (
+        source
+        and source.bold
+        and (not options or source.size >= _BOLD_BODY_MIN or re.search("[!！]", item.target_text))
+    )
     if options and options.font != "auto" and item.block_type == "dialogue":
-        if options.font == "rounded" and (
-            re.search(r"大喊|怒吼|喊叫|shout|yell", tone)
-            or (source and source.bold and re.search("[!！]", item.target_text))
-        ):
+        if options.font == "rounded" and emphatic:
             return "emphasis"
         return options.font
     if re.search(r"手写|手寫|手書|handwrit", tone) or (source and source.handwritten):
@@ -61,9 +67,7 @@ def text_style(item, source, options=None):
         )
     ):
         return "serif"
-    if options and not re.search(r"[!！]{1,2}|大喊|怒吼|喊叫|shout|yell", item.target_text + tone):
-        return "dialogue"
-    if re.search(r"大喊|怒吼|喊叫|shout|yell", tone) or (source and source.bold):
+    if emphatic:
         return "emphasis"
     return "dialogue"
 

@@ -10,19 +10,19 @@ from unicodedata import east_asian_width
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .chinese import KANA as _KANA
 from .errors import DomainError
 from .lettering_style import preferred_fonts
-from .linebreak import Paragraph
+from .linebreak import ELLIPSES, Paragraph
 
 _VERTICAL = str.maketrans(
     "，。、！？：；（）「」『』…—《》〈〉【】", "︐︒︑︕︖︓︔︵︶﹁﹂﹃﹄︙︱︽︾︿﹀︻︼"
 )
 _NARROW_MARKS = str.maketrans("！？", "!?")
 _WAVES = {"～", "〜", "~"}
-# The middle dot U+30FB is also a bullet in translated Chinese lists.
-_KANA = re.compile(r"[ぁ-ゖゝ-ゟァ-ヺヽ-ヿ]")
 _YAHEI = {"msyh.ttc", "msyhbd.ttc", "msyhl.ttc"}
 _MARK_INSET = 0.16
+_COLUMN_AIR = 0.45
 _BOLD_FACES = {
     "msyh.ttc": "msyhbd.ttc",
     "YuGothM.ttc": "YuGothB.ttc",
@@ -133,6 +133,17 @@ def _bands(mask, inner, vertical, step, gap, count, shift, *, measured):
     return lines[::-1] if vertical else lines
 
 
+def _column_head(rows, bands, measure):
+    """Centre the longest column while keeping a shared head inside every band."""
+    lengths = [measure(a, b) for a, b in rows]
+    first = max(y for y, _, _ in bands)
+    last = min(y + span - length for (y, _, span), length in zip(bands, lengths, strict=True))
+    middle = sum(2 * y + span for y, _, span in bands) // (2 * len(bands))
+    ideal = middle - max(lengths) // 2
+    head = max(first, min(last, ideal))
+    return head, min(head - first, last - head), abs(head - ideal)
+
+
 def _break_lines(paragraph, measure, frame, step, gap, size, contour, prefer_columns=False):
     x, y, w, h = frame
     vertical = paragraph.vertical
@@ -150,13 +161,15 @@ def _break_lines(paragraph, measure, frame, step, gap, size, contour, prefer_col
         bands = [(x, top + i * (step + gap), w) for i in range(len(rows))]
         return (score, rows, bands[::-1] if vertical else bands)
     mask, inner = contour
+    dialogue = vertical and paragraph.dialogue and paragraph.measured
     best = None
     minimum = max(1, int(measure(0, len(paragraph.units)) // w))
     for count in range(minimum, min(limit, minimum + 8) + 1):
         if best and count >= best[0]:
             break
         offset = max(1, size // 4)
-        for shift in (0, -offset, offset):
+        shifts = (0, -offset, offset, -2 * offset, 2 * offset) if dialogue else (0, -offset, offset)
+        for shift in shifts:
             bands = _bands(mask, inner, vertical, step, gap, count, shift, measured=paragraph.measured)
             if not bands:
                 continue
@@ -171,8 +184,11 @@ def _break_lines(paragraph, measure, frame, step, gap, size, contour, prefer_col
             if result:
                 score, rows = result
                 score += abs(shift) / size
+                if dialogue:
+                    _, air, drift = _column_head(rows, bands, measure)
+                    score += 3 * max(0, _COLUMN_AIR - air / size) + drift / size
                 if prefer_columns and count == 1:
-                    score += 2.2
+                    score += 1.2 if dialogue else 2.2
                 if not best or score < best[0]:
                     best = (score, rows, bands)
     return best
@@ -196,14 +212,18 @@ def _comma_face(path, size):
 
 
 def _vertical_glyph(path, font, unit, chunk, japanese, chinese):
-    display = chunk if unit.pair else chunk.translate(_VERTICAL)
+    display = chunk if unit.combined else chunk.translate(_VERTICAL)
     if chunk in _WAVES and (chinese or japanese):
         # The font's horizontal wave keeps its shape when rotated. An em dash
         # or a wavy underline would change the character and its bearings.
         return chunk, font, True, False
-    if chinese and chunk in ("・・・", "...", "···") and not _missing(path, "︙"):
-        return "︙", font, False, False
-    if chinese and unit.pair:
+    if chinese and chunk in ELLIPSES:
+        if not _missing(path, "︙"):
+            return "︙", font, False, False
+        return "…" if not _missing(path, "…") else chunk, font, True, False
+    if chinese and chunk == "⋯":
+        return chunk, font, True, False
+    if chinese and unit.combined:
         display = chunk.translate(_NARROW_MARKS)
     elif chinese and chunk in ("!", "?"):
         display = ("！" if chunk == "!" else "？").translate(_VERTICAL)
@@ -219,6 +239,31 @@ def _vertical_glyph(path, font, unit, chunk, japanese, chinese):
     return display, font, turn, punct
 
 
+def _vertical_spacing(face, display, punct, advance, paragraph, size):
+    """Return cell advance and removable space at the head and foot of a column."""
+    if paragraph.dialogue and display and all(c in "!?！？︕︖" for c in display):
+        visible = face.getmask(display, mode="L").getbbox()
+        if visible:
+            ink = visible[3] - visible[1]
+            advance = max(round(size * 0.82), ink + 2 * max(1, round(size * 0.06)))
+        return advance, 0, 0
+    if punct or (paragraph.dialogue and display in "︵﹁﹃︽︿︻︶﹂﹄︾﹀︼"):
+        visible = face.getmask(display, mode="L").getbbox()
+        if visible:
+            ink = visible[3] - visible[1]
+            if not paragraph.chinese:
+                return max((size + 1) // 2, ink + size // 5), 0, 0
+            compact = max((size + 1) // 2, ink + round(size * _MARK_INSET))
+            if punct:
+                if paragraph.dialogue:
+                    advance = max(compact + max(1, round(size * 0.05)), round(size * 0.58))
+                else:
+                    advance = max(compact, round(size * 0.82))
+            trim = max(0, advance - compact)
+            return (advance, trim, 0) if display in "︵﹁﹃︽︿︻" else (advance, 0, trim)
+    return advance, 0, 0
+
+
 def _metrics(paragraph, path, size, japanese):
     font = _font(path, size)
     # Preserve the em advance, including at zero tracking. Full-bleed YaHei
@@ -229,69 +274,64 @@ def _metrics(paragraph, path, size, japanese):
     units, text = paragraph.units, paragraph.text
     advances = [0]
     trims = [0] * (len(units) + 1)
+    heads = [0] * (len(units) + 1)
     glyphs = []
     step = size
     top, bottom = font.getmetrics()[0], 0
-    for unit in units:
+    for index, unit in enumerate(units):
         chunk = text[unit.start : unit.end].replace("\t", " ")
         if chunk.startswith(("\r", "\n")):
             glyphs.append(None)
             advances.append(advances[-1])
             continue
         if paragraph.vertical:
+            if paragraph.dialogue and chunk == "," and not _missing(path, "，"):
+                before, after = text[unit.start - 1 : unit.start], text[unit.end : unit.end + 1]
+                if not (before.isdigit() and after.isdigit()):
+                    chunk = "，"
             upright = body if chunk.isalpha() and east_asian_width(chunk[0]) in "WF" else font
             display, face, rotate, punct = _vertical_glyph(
                 path, upright, unit, chunk, japanese, paragraph.chinese
             )
-            if unit.pair:
+            if unit.combined:
                 while face.size > 4 and face.getlength(display) > size:
                     face = _font(path, face.size - 1)
             left, t, r, b = face.getbbox(display)
             glyphs.append((display, face, rotate, punct))
             step = max(step, b - t if rotate else r - left)
             length = max(size, r - left if rotate else b - t)
-            if punct:
-                visible = face.getmask(display, mode="L").getbbox()
-                if visible:
-                    ink = visible[3] - visible[1]
-                    # Reserve space above the mark even in a short column. Only
-                    # its trailing white space is available for end trimming.
-                    if paragraph.chinese:
-                        compact = max((size + 1) // 2, ink + round(size * _MARK_INSET))
-                        length = max(compact, round(size * 0.82))
-                        trims[len(advances)] = length - compact
-                    else:
-                        length = max((size + 1) // 2, ink + size // 5)
+            length, heads[index], trims[index + 1] = _vertical_spacing(
+                face, display, punct, length, paragraph, size
+            )
         else:
             _, t, _, b = font.getbbox(chunk)
             if b > t:
                 top, bottom = min(top, t), max(bottom, b)
             length = font.getlength(chunk)
-        if len(advances) in paragraph.hidden:
-            trims[len(advances)] = length
+        if index + 1 in paragraph.hidden:
+            trims[index + 1] = length
         advances.append(advances[-1] + length)
     if not paragraph.vertical:
         step = max(size, bottom - top)
 
     def measure(a, b):
-        return advances[b] - advances[a] - (trims[b] if b > a else 0)
+        return advances[b] - advances[a] - (heads[a] + trims[b] if b > a else 0)
 
-    return step, measure, glyphs, (step - bottom - top) // 2, advances
+    return step, measure, glyphs, (step - bottom - top) // 2, advances, heads
 
 
 def _draw(paragraph, path, size, bounds, metrics, plan):
-    step, measure, glyphs, baseline, advances = metrics
+    step, measure, glyphs, baseline, advances, heads = metrics
     _, rows, bands = plan
     alpha = Image.new("L", bounds)
     lines = []
     units, text = paragraph.units, paragraph.text
-    tallest = max(measure(a, b) for a, b in rows)
     if paragraph.vertical:
-        center = sum(2 * start + span for start, _, span in bands) // (2 * len(bands))
-        last = min(y + w - measure(a, b) for (a, b), (y, _, w) in zip(rows, bands, strict=True))
-        start_y = max(min(last, center - tallest // 2), max(y for y, _, _ in bands))
-        if any(start_y + measure(a, b) > y + w for (a, b), (y, _, w) in zip(rows, bands, strict=True)):
+        start_y, air, _ = _column_head(rows, bands, measure)
+        if air < 0:
             return None
+    else:
+        tallest = max(measure(a, b) for a, b in rows)
     for (a, b), (along, cross, space) in zip(rows, bands, strict=True):
         if a == b:
             continue
@@ -314,8 +354,9 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
                 visible = glyph.getbbox() if paragraph.measured or paragraph.chinese or punct else None
                 if visible:
                     glyph = glyph.crop(visible)
-                offset = advances[j] - advances[a]
-                height = strip.height - offset if j + 1 == b else advances[j + 1] - advances[j]
+                offset = advances[j] - advances[a] - (heads[a] if j > a else 0)
+                end_y = min(strip.height, advances[j + 1] - advances[a] - heads[a])
+                height = end_y - offset
                 if glyph.height > height or glyph.width > step:
                     return None
                 dx, dy = (step - glyph.width) // 2, (height - glyph.height) // 2
@@ -367,8 +408,62 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
     return alpha
 
 
-def _center_ink(alpha, mask):
-    """Nudge the visible block towards the safe area centroid without moving individual lines."""
+def _column_offset(mask, lines, box, size):
+    """Slide intact columns together. Prefer the body's central axis over a balloon tail."""
+    import cv2
+    import numpy as np
+
+    left, top, right, bottom = box
+    height, width = mask.shape
+    mid_x, mid_y = (left + right) // 2, (top + bottom) // 2
+    side = min(size, width // 4)
+    rise = min(size, height // 4)
+    xs = np.arange(
+        max(1 - left, -side, -min(line["origin"][0] for line in lines)), min(width - right, side + 1)
+    )
+    ys = np.arange(
+        max(1 - top, -rise, -min(line["origin"][1] for line in lines)), min(height - bottom, rise + 1)
+    )
+    if not xs.size or not ys.size:
+        return 0, 0
+
+    def axis(valid, middle):
+        before = np.flatnonzero(~valid[:middle])
+        after = np.flatnonzero(~valid[middle:])
+        lo = int(before[-1]) + 1 if before.size else 0
+        hi = int(after[0]) + middle if after.size else len(valid)
+        return (lo + hi) / 2 if lo < middle < hi else middle
+
+    half = max(1, size // 2)
+    middle = mask[max(0, mid_y - half) : mid_y + half].all(axis=0)
+    target_x = axis(middle, mid_x)
+    # Measure the middle of the outline across a glyph-wide band at each
+    # possible horizontal position, independently of the outer columns.
+    mask = (mask != 0).astype(np.uint8)
+    strip = cv2.erode(mask, np.ones((1, 2 * half + 1), np.uint8))
+    targets = np.array([axis(strip[:, mid_x + dx] != 0, mid_y) for dx in xs])
+    distance = cv2.distanceTransform(np.pad(mask, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    clearance = np.full((len(ys), len(xs)), size, np.float32)
+    for line in lines:
+        x, y, r, b = line["ink"]
+        # A rectangular minimum checks all offsets at once, including notches
+        # and interior artwork that an outline alone cannot exclude.
+        area = distance[y + ys[0] : b + ys[-1], x + xs[0] : r + xs[-1]]
+        room = cv2.erode(area, np.ones((b - y, r - x), np.uint8), anchor=(0, 0))
+        np.minimum(clearance, room[: len(ys), : len(xs)], out=clearance)
+    dx = (left + right) / 2 + xs - target_x
+    dy = (top + bottom) / 2 + ys[:, None] - targets
+    # Where the normal margin cannot fit, stay within half a pixel of the
+    # best available clearance. Otherwise prioritize centring the block.
+    minimum = max(2, min(_COLUMN_AIR * size, clearance.max() - 0.5))
+    score = dx**2 + dy**2
+    score[clearance < minimum] = np.inf
+    row, col = np.unravel_index(score.argmin(), score.shape)
+    return (int(xs[col]), int(ys[row])) if np.isfinite(score[row, col]) else (0, 0)
+
+
+def _center_ink(alpha, mask, *, columns=False):
+    """Move the ink and editor hit boxes together, keeping all chosen breaks."""
     import numpy as np
 
     left, top, right, bottom = alpha.getbbox()
@@ -379,9 +474,12 @@ def _center_ink(alpha, mask):
         center = np.average(np.arange(len(profile)), weights=profile) + 0.5
         return max(-limit, min(limit, round(center - midpoint)))
 
-    dx = offset(0, (left + right) / 2)
-    dy = offset(1, (top + bottom) / 2)
     lines = alpha.info["lines"]
+    if columns:
+        dx, dy = _column_offset(mask, lines, (left, top, right, bottom), alpha.info["font_size"])
+    else:
+        dx = offset(0, (left + right) / 2)
+        dy = offset(1, (top + bottom) / 2)
     while dx or dy:
         for line in lines:
             x, y = line["origin"]
@@ -416,6 +514,7 @@ def lettering(
     protected=(),
     contour=None,
     source: SourceTypography | None = None,
+    source_text: str | None = None,
     balance=False,
     face_style="",
     punctuation="original",
@@ -446,7 +545,13 @@ def lettering(
         and (bool(re.search(r"[㐀-鿿]", text)) or (zh_target and not any(c.isalpha() for c in text)))
     )
     paragraph = Paragraph(
-        text, vertical, protected, measured=source is not None, chinese=chinese, punctuation=punctuation
+        text,
+        vertical,
+        protected,
+        measured=source is not None,
+        chinese=chinese,
+        punctuation=punctuation,
+        source_text=source_text if balance and not fixed and len(text) <= 320 else None,
     )
     style = face_style if paragraph.chinese else ""
     path = _choose(
@@ -457,7 +562,7 @@ def lettering(
     )
     balance = balance and not fixed and paragraph.cjk and len(text) <= 80 and not re.search(r"[\r\n]", text)
     source_gap = source.column_gap if source and vertical and contour else 0
-    prefer_columns = balance and source_gap > 0 and paragraph.content[-1] >= 6
+    prefer_columns = balance and source_gap > 0 and paragraph.content[-1] >= (7 if paragraph.dialogue else 6)
     inset = 1 if contour else max(1, min(w, h) // 24)
     frame = (inset, inset, w - 2 * inset, h - 2 * inset)
     low, high = preferred if fixed else 7, min(180, *frame[2:], preferred or 180)
@@ -471,25 +576,36 @@ def lettering(
         gap = max(1, leading + spacing)
         plan = _break_lines(paragraph, metrics[1], frame, metrics[0], gap, size, contour, prefer_columns)
         if plan and source_gap > 0.2 and not spacing and len(plan[1]) == 2:
-            wider = round(size * min(0.45, source_gap))
+            wider = round(size * min(0.32 if paragraph.dialogue else 0.45, source_gap))
             if wider > gap:
                 alternative = _break_lines(
                     paragraph, metrics[1], frame, metrics[0], wider, size, contour, prefer_columns
                 )
-                if alternative and alternative[1] == plan[1]:
+                if (
+                    alternative
+                    and alternative[1] == plan[1]
+                    and (not paragraph.dialogue or alternative[0] <= plan[0] + 0.2)
+                ):
                     plan = alternative
         alpha = _draw(paragraph, path, size, bounds, metrics, plan) if plan else None
-        return alpha, plan
+        quality = None
+        if alpha and balance:
+            tight = False
+            if contour and vertical and paragraph.dialogue and paragraph.measured:
+                _, air, drift = _column_head(plan[1], plan[2], metrics[1])
+                tight = air < size * 0.18 or drift > size * 0.25
+            quality = (*paragraph.break_quality(plan[1]), tight)
+        return alpha, plan, quality
 
     while low <= high:
         # Most short captions already fit at the requested cap.
         size = high if best is None and preferred and high == preferred else (low + high) // 2
-        alpha, plan = attempt(size)
+        alpha, plan, candidate = attempt(size)
         if alpha:
             if best:
                 best.close()
             best = alpha
-            rows = plan[1]
+            quality = candidate
             low = size + 1
         else:
             high = size - 1
@@ -501,22 +617,21 @@ def lettering(
         )
     largest = best.info["font_size"]
     if balance and largest > 10:
-        quality = paragraph.break_quality(rows)
         floor = max(10, largest * 9 // 10)
         for size in sorted({largest - 1, round(largest * 0.95), floor}, reverse=True):
-            if quality == (0, 0):
+            if not any(quality):
                 break
             if not floor <= size < largest:
                 continue
-            alpha, plan = attempt(size)
+            alpha, plan, candidate = attempt(size)
             if alpha:
-                candidate = paragraph.break_quality(plan[1])
-                if candidate < quality and not (prefer_columns and len(plan[1]) == 1):
+                improves = candidate < quality and (candidate[:-1] < quality[:-1] or size >= largest * 0.94)
+                if improves and not (prefer_columns and len(plan[1]) == 1):
                     best.close()
                     best, quality = alpha, candidate
                 else:
                     alpha.close()
     best.info["fit_size"] = largest
     if balance and paragraph.chinese and contour and not paragraph.align_left:
-        _center_ink(best, contour[0])
+        _center_ink(best, contour[0], columns=vertical and paragraph.dialogue)
     return best

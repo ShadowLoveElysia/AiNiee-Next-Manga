@@ -76,13 +76,17 @@ $first = $volume.pages[0]
 
 中文嵌字默认不另加字距，横排行距与竖排列距以字号的 120% 为基准。原稿双列间距和手动间距仍可调整。竖排微软雅黑的汉字在原字格内留出少量空白，逗号优先使用本机带弯尾的字形。参考 [fushi-layout 的标点分类](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/text/cjk_spacing.rs)和[竖排行末处理](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/layout/vertical_line.rs)，本地排版分别计算行内和行末的标点占位，优先避免在停顿前后拆出单字。短句自动排版在气泡安全范围内按可见字形整体居中。
 
-中文对白默认匹配原稿字重、文字用途和已有语气。整页统一圆黑体可用 `--font-preset rounded`，也可选择 `auto`、`sans`、`serif`、`handwriting` 或 `pop`。默认 `--punctuation breaks` 在换行或换列时隐藏逗号。选择 `original` 保留标点，选择 `compact` 还会隐藏末尾的中文逗号和句号。锁定、手动排字框与指定字号优先。
+中文对白默认按原稿笔画、文字用途和已有语气选字。用 `--font-preset rounded` 统一圆体时，较大的粗笔画对白和喊声优先用 Bold，小字优先用 Medium。`auto` 还能按手写批注、内心独白和恳求语气选用楷体或宋体。另可选 `sans`、`serif`、`handwriting` 或 `pop`。
+
+默认 `--punctuation breaks` 仅在换行或换列时隐藏逗号。选择 `original` 保留标点，选择 `compact` 还会隐藏末尾的逗号和中文句号。数字之间的逗号、问叹号和省略号保留。自动竖排参考 [fushi-layout 的换行测量](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/layout/breaking.rs)和[竖排标点定位](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/layout/vertical_flow.rs)，按可见字形收紧列首开括号、列末闭括号的留白。测量、预览和合成共用断点和显示范围，原译稿中的标点保持不变。
 
 随附 [4 个开源字体家族及其许可](src/ainiee_manga/fonts/NOTICE.md)，无需系统安装。全局 `AINIEE_MANGA_FONT` 或各用途的 `AINIEE_MANGA_FONT_DIALOGUE`、`AINIEE_MANGA_FONT_EMPHASIS`、`AINIEE_MANGA_FONT_HANDWRITING`、`AINIEE_MANGA_FONT_THOUGHT`、`AINIEE_MANGA_FONT_NARRATION`、`AINIEE_MANGA_FONT_EFFECT` 可指定本机字体。缺字时尝试其他字体。手写、语气与标题判断仍需抽查。
 
 本地 Hayai 自动修复会检查横排列表、分离注音、按分格补检未覆盖的日文批注。小字需多次识别一致。署名和背景过于复杂的图案字可保留原图。清字时保护跨越裁片的画线，并按网点周期寻找可复用的背景。
 
-竖排先找各列都能开始的位置，再按各自剩余高度断行。原稿有多列时，较长的译文优先试排多列。参考 [MTU 的单字行与标点评分](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/rendering/auto_linebreak.py#L85-L122)及[中文后缀处理](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/rendering/chinese_linebreak.py#L547-L585)，中日文短对白最多再试三个相近字号，尽量让句尾助词跟随正文。使用本地规则，无需下载分词模型。保留人工换行、指定字号和手动排字区，不会改写译文。多行项目符号列表优先左对齐。
+自动中文对白参考 [Koharu 的中文词边界](https://github.com/koharu-rs/koharu/blob/5bf92bb705caf2ee2e0c51e7f52d6b13d3bfff6d/crates/koharu-renderer/src/text/breaks.rs)，320 字以内优先使用系统 ICU 词典。无需联网或另装分词模型。没有 ICU 时仍保护说话人、日文原稿与译稿共用的汉字词、叠词和常用数量词。系统词典版本、未登记的译名和过窄的气泡都可能影响断句。人工换行、锁定、指定字号和手动排字区优先，排版不会在气泡间调换文字。
+
+竖排参考 [Koharu 的整段断行](https://github.com/koharu-rs/koharu/blob/5bf92bb705caf2ee2e0c51e7f52d6b13d3bfff6d/crates/koharu-renderer/src/text/lines.rs)和[轮廓内试排](https://github.com/koharu-rs/koharu/blob/5bf92bb705caf2ee2e0c51e7f52d6b13d3bfff6d/crates/koharu-renderer/src/text/fit.rs)，先找共用的列首，再比较各列可用高度、边缘留白和整块偏移。短句可以一列读完，长句优先沿用原稿的多列节奏。结合 [MTU 的单字行与标点评分](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/rendering/auto_linebreak.py#L85-L122)及[中文后缀处理](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/rendering/chinese_linebreak.py#L547-L585)，中日文短对白最多再试三个相近字号，尽量让句尾助词跟随正文。多行项目符号列表优先左对齐。
 
 **HighRes** 是来自 [Koharu](https://github.com/koharu-rs/koharu) 的高分辨率漫画版面检测模型。使用支持 HighRes 的扩展时，可在漫画工作台的模型列表中单独安装 [HighRes](https://huggingface.co/erdeneetemp/koharu-layout-highres-onnx)（ONNX，约 175 MB，Apache-2.0），再选本地 Hayai。常用模型包保持不变。命令行和 API 仍使用标识 `koharu_layout_highres`。未安装或启动前设置 `AINIEE_MANGA_HIGHRES=0` 时，Hayai 沿用 RapidOCR 和可选 CTD 的检测方式。已安装的权重校验失败时请重新校验模型。CPU 运行高分辨率模型较慢，推荐有足够显存时使用。
 

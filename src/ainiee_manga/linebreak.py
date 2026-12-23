@@ -4,6 +4,8 @@ import re
 from dataclasses import dataclass
 from unicodedata import category
 
+from .chinese import word_penalties
+
 _OPEN = frozenset("（《〈「『【“‘([{︵﹁﹃︽︿︻")
 _CLOSE = frozenset(
     "—―–，。、？！：；…）》〉」』】”’!?.:;,)]}︐︒︑︕︖︓︔︶﹂﹄︾﹀︼ー〜～ぁぃぅぇぉっゃゅょァィゥェォッャュョ"
@@ -14,6 +16,8 @@ _KEEP = re.compile(
     re.UNICODE,
 )
 _LATIN = re.compile(r"[A-Za-z]+|[0-9０-９]+|[!?！？]{2}")
+_TRIPLE = re.compile(r"[!?！？]{3}(?![!?！？])")
+ELLIPSES = ("・・・", "...", "···")
 _VALUE = re.compile(
     r"\d+(?:[.,]\d+)*(?:[ \t]*[/／][ \t]*\d+)?[％%]?"
     r"(?:[ \t]*[(（][+＋−-]?\d+[％%]?[)）])?"
@@ -37,7 +41,11 @@ class Unit:
     start: int
     end: int
     turn: bool = False
-    pair: bool = False
+    combined: bool = False
+
+    @property
+    def pair(self):
+        return self.combined and self.end - self.start == 2
 
 
 def _clusters(text):
@@ -68,20 +76,19 @@ def _units(text, vertical, chinese=False):
     ends = dict(_clusters(text))
     pos = 0
     while pos < len(text):
-        if (
-            vertical
-            and chinese
-            and text[pos : pos + 3] in ("・・・", "...", "···")
-            and ends[pos + 2] == pos + 3
-        ):
+        if vertical and chinese and text[pos : pos + 3] in ELLIPSES and ends[pos + 2] == pos + 3:
             yield Unit(pos, pos + 3)
             pos += 3
             continue
-        match = _LATIN.match(text, pos) if vertical else None
+        # Use pairs with one final triplet for odd runs. A lone closing
+        # exclamation below a pair reads as a second, unrelated mark.
+        match = _TRIPLE.match(text, pos) if vertical and chinese else None
+        if vertical and not match:
+            match = _LATIN.match(text, pos)
         if match and (match.end() in ends or match.end() == len(text)):
             group = match[0]
-            if len(group) == 2 and not group.isalpha():
-                yield Unit(pos, match.end(), pair=True)
+            if (len(group) == 2 and not group.isalpha()) or group[0] in "!?！？":
+                yield Unit(pos, match.end(), combined=True)
             elif len(group) > 1 and not (group.isupper() and len(group) <= 4):
                 yield Unit(pos, match.end(), turn=True)
             else:
@@ -121,7 +128,15 @@ def _costs(text, protected):
 
 class Paragraph:
     def __init__(
-        self, text, vertical=False, protected=(), *, measured=False, chinese=False, punctuation="original"
+        self,
+        text,
+        vertical=False,
+        protected=(),
+        *,
+        measured=False,
+        chinese=False,
+        punctuation="original",
+        source_text=None,
     ):
         self.text = text
         self.units = list(_units(text, vertical, chinese))
@@ -129,17 +144,22 @@ class Paragraph:
         self.vertical = vertical
         self.measured = measured
         self.chinese = chinese
+        self.dialogue = chinese and source_text is not None and not structured(text)
+        self.words = word_penalties(text, source_text) if self.dialogue else {}
         self.hidden = set()
         if chinese and punctuation != "original":
             last = len(text.rstrip())
             for i, unit in enumerate(self.units, 1):
                 c = text[unit.start : unit.end]
-                if unit.start == 0 or not text[unit.start - 1].isalnum():
+                if unit.start == 0:
+                    continue
+                prev = text[unit.start - 1]
+                if not prev.isalnum() and prev not in "）》〉」』】”’)]}︶﹂﹄︾﹀︼～〜~…︙⋯":
                     continue
                 if c in ("，", ",", "︐") and unit.end < last:
-                    if not (text[unit.start - 1].isdigit() and text[unit.end].isdigit()):
+                    if not (prev.isdigit() and text[unit.end].isdigit()):
                         self.hidden.add(i)
-                if punctuation == "compact" and unit.end == last and c in ("，", "。", "︐", "︒"):
+                if punctuation == "compact" and unit.end == last and c in ("，", ",", "。", "︐", "︒"):
                     self.hidden.add(i)
         self.fields = set()
         if not vertical and structured(text):
@@ -156,7 +176,7 @@ class Paragraph:
         self.pauses = {
             i
             for i, unit in enumerate(self.units, 1)
-            if text[unit.end - 1] in _PAUSE and 0 < self.content[i] < self.content[-1]
+            if (text[unit.end - 1] in _PAUSE or i in self.hidden) and 0 < self.content[i] < self.content[-1]
         }
         self.penalties = [None] + [self.penalty(i) for i in range(1, len(self.units) + 1)]
 
@@ -167,11 +187,17 @@ class Paragraph:
         a, b = self.text[i - 1], self.text[i]
         if b in _CLOSE or a in _OPEN or b.isspace() or a in "\u00a0\u2060":
             return None
+        if self.dialogue and (
+            b in "·・⋯︙~" or (a in "·・" and self.units[end - 1].start == i - 1 and b.isalnum())
+        ):
+            return None
         if i in self.costs:
             return self.costs[i]
+        if i in self.words:
+            return self.words[i]
         if self.measured and a in "っッ":
             return 1.5
-        if a.isspace() or a in _CLOSE or b in _OPEN:
+        if a.isspace() or a in _CLOSE or b in _OPEN or end in self.pauses:
             return 0
         if self.isolates_character(end):
             return 1.6
@@ -179,6 +205,8 @@ class Paragraph:
             b == "了" and (i + 1 == len(self.text) or self.text[i + 1] in _CLOSE)
         ):
             return 1.2
+        if self.dialogue and b in "地得着著过過" and i + 1 not in self.words:
+            return 0.95
         if self.cjk and (a == "一" or (i + 1 < len(self.text) and self.text[i + 1] in _PAUSE)):
             return 0.75
         if a in "们們的了和与在去到是就也都把被" or b in "看听说想要让给从向对但却又还再":
@@ -205,17 +233,19 @@ class Paragraph:
     def break_quality(self, rows):
         """Rank short dialogue layouts by isolated characters and unbroken clauses."""
         if len(rows) < 2:
-            return 0, 0
+            return 0, 0, 0
+        splits = sum(self.words.get(self.units[b].start, 0) for _, b in rows[:-1])
         weak = sum(self.weak_line(a, b) for a, b in rows)
         weak += sum(self.isolates_character(b) for _, b in rows[:-1])
         pauses = sum(b in self.pauses for _, b in rows[:-1])
         missed = min(len(self.pauses), len(rows) - 1) - pauses
-        return weak, missed + int(len(self.units) <= 5 and self.text[-1] not in "ー―—")
+        return splits, weak, missed + int(len(self.units) <= 5 and self.text[-1] not in "ー―—")
 
     def wrap(self, measure, widths, *, exact=False, emergency=False):
         """Find the minimum cost path through legal breaks, respecting hard newlines."""
         units, text = self.units, self.text
         count = len(units)
+        weight = 1.6 if self.dialogue and exact else 1
         # Each state stores just the best predecessor for a given next start.
         states = {0: (0, None)}
         best = None
@@ -249,7 +279,7 @@ class Paragraph:
                         continue
                     slack = 1 - length / width
                     tail = (end == count or hard) and start and text[units[start - 1].start] not in "\r\n"
-                    value = score + 1 + cost + slack**2 + (1.8 if tail and slack > 0.67 else 0)
+                    value = score + 1 + cost + weight * slack**2 + (1.8 if tail and slack > 0.67 else 0)
                     if self.weak_line(start, cut):
                         value += 1.5
                     if end == count:
