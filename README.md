@@ -74,6 +74,10 @@ $first = $volume.pages[0]
 
 自动对白在有 HighRes 文字遮罩时参考[原稿的行列宽度与笔画](https://github.com/koharu-rs/koharu/blob/86574ac27c7ad84a992e7ce9e90e49d4f4b6ba4f/crates/koharu-ml/src/koharu_layout_highres/measure.rs#L215-L316)。排版会降低细小注音对字号的影响，粗笔画对白优先试用同系列粗体。缺少粗体或字符覆盖不完整时继续按原顺序选字体。指定 `AINIEE_MANGA_FONT` 后优先使用指定字体。自动匹配无法精确还原原作字体。
 
+中文嵌字默认不另加字距，横排行距与竖排列距以字号的 120% 为基准。原稿双列间距和手动间距仍可调整。竖排微软雅黑的汉字在原字格内留出少量空白，逗号优先使用本机带弯尾的字形。参考 [fushi-layout 的标点分类](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/text/cjk_spacing.rs)和[竖排行末处理](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/layout/vertical_line.rs)，本地排版分别计算行内和行末的标点占位，优先避免在停顿前后拆出单字。短句自动排版在气泡安全范围内按可见字形整体居中。
+
+自动选字会结合文字类型、已有语气标记和清字前的笔画方向。手写判断依赖原稿遮罩，斜排、低分辨率或装饰字可能误判。手写文字优先尝试本机楷体，旁白优先宋体，内心独白优先细黑体。没有能覆盖整段的对应字体时回退到常规选字。锁定、手动排字框和指定字号不触发风格推断。可将 `AINIEE_MANGA_FONT_DIALOGUE`、`AINIEE_MANGA_FONT_EMPHASIS`、`AINIEE_MANGA_FONT_HANDWRITING`、`AINIEE_MANGA_FONT_THOUGHT`、`AINIEE_MANGA_FONT_NARRATION` 或 `AINIEE_MANGA_FONT_EFFECT` 设为本地字体路径。全局 `AINIEE_MANGA_FONT` 优先。不会下载字体或自动改写已有成品。
+
 竖排先找各列都能开始的位置，再按各自剩余高度断行。原稿有多列时，较长的译文优先试排多列。参考 [MTU 的单字行与标点评分](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/rendering/auto_linebreak.py#L85-L122)及[中文后缀处理](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/rendering/chinese_linebreak.py#L547-L585)，中日文短对白最多再试三个相近字号，尽量让句尾助词跟随正文。使用本地规则，无需下载分词模型。保留人工换行、指定字号和手动排字区，不会改写译文。多行项目符号列表优先左对齐。
 
 **HighRes** 是来自 [Koharu](https://github.com/koharu-rs/koharu) 的高分辨率漫画版面检测模型。使用支持 HighRes 的扩展时，可在漫画工作台的模型列表中单独安装 [HighRes](https://huggingface.co/erdeneetemp/koharu-layout-highres-onnx)（ONNX，约 175 MB，Apache-2.0），再选本地 Hayai。常用模型包保持不变。命令行和 API 仍使用标识 `koharu_layout_highres`。未安装或启动前设置 `AINIEE_MANGA_HIGHRES=0` 时，Hayai 沿用 RapidOCR 和可选 CTD 的检测方式。已安装的权重校验失败时请重新校验模型。CPU 运行高分辨率模型较慢，推荐有足够显存时使用。

@@ -1,6 +1,7 @@
 """Compute conservative inscribed areas independently of the ink-removal mask."""
 
 from .errors import DomainError
+from .lettering_style import handwritten_ink, text_style
 from .linebreak import structured
 from .typesetting import SourceTypography, lettering
 from .vision_models import balloons
@@ -203,8 +204,12 @@ def measure_source(tile, support=None):
     padded = np.pad(ink, 1)
     edges = sum(np.count_nonzero(np.diff(padded, axis=axis)) for axis in (0, 1))
     thickness = 2 * len(xs) / int(edges)
+    bold = thickness >= 0.085 * width + 0.55
     return direction, SourceTypography(
-        round(width * 1.1), thickness >= 0.085 * width + 0.55, cg / width if direction == "vertical" else 0
+        round(width * 1.1),
+        bold,
+        cg / width if direction == "vertical" else 0,
+        handwritten=not bold and handwritten_ink(gray, ink),
     )
 
 
@@ -250,11 +255,9 @@ def fit(item, region, direction, preferred, size, hint="auto", *, language="", p
         if len(region) > 3 or (safe[2] - safe[0]) * (safe[3] - safe[1]) >= 0.85 * (r - x) * (b - y):
             x, y, r, b = safe
     style = item.layout
-    auto_dialogue = (
-        item.block_type == "dialogue"
-        and not item.locked
-        and not (style and (style.bounds or style.font_size))
-    )
+    automatic = not item.locked and not (style and (style.bounds or style.font_size))
+    face_style = text_style(item, source) if automatic else ""
+    auto_dialogue = automatic and item.block_type == "dialogue"
     if not auto_dialogue:
         source = None
     typical = max(14, round(size[0] / 39))
@@ -287,6 +290,7 @@ def fit(item, region, direction, preferred, size, hint="auto", *, language="", p
         fixed=fixed,
         language=language,
         protected=(item.speaker,),
+        face_style=face_style,
         source=source,
         balance=auto_dialogue,
     )

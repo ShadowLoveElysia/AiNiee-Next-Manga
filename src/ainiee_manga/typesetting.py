@@ -11,9 +11,17 @@ from unicodedata import east_asian_width
 from PIL import Image, ImageDraw, ImageFont
 
 from .errors import DomainError
+from .lettering_style import preferred_fonts
 from .linebreak import Paragraph
 
-_VERTICAL = str.maketrans("，。、！？：；（）「」『』…—", "︐︒︑︕︖︓︔︵︶﹁﹂﹃﹄︙︱")
+_VERTICAL = str.maketrans(
+    "，。、！？：；（）「」『』…—《》〈〉【】", "︐︒︑︕︖︓︔︵︶﹁﹂﹃﹄︙︱︽︾︿﹀︻︼"
+)
+_NARROW_MARKS = str.maketrans("！？", "!?")
+# The middle dot U+30FB is also a bullet in translated Chinese lists.
+_KANA = re.compile(r"[ぁ-ゖゝ-ゟァ-ヺヽ-ヿ]")
+_YAHEI = {"msyh.ttc", "msyhbd.ttc", "msyhl.ttc"}
+_MARK_INSET = 0.16
 _BOLD_FACES = {
     "msyh.ttc": "msyhbd.ttc",
     "YuGothM.ttc": "YuGothB.ttc",
@@ -27,6 +35,7 @@ class SourceTypography:
     size: int
     bold: bool
     column_gap: float
+    handwritten: bool = False
 
 
 @lru_cache(maxsize=1)
@@ -43,9 +52,6 @@ def _fonts():
         Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
     ]
-    override = os.environ.get("AINIEE_MANGA_FONT")
-    if override:
-        paths.insert(0, Path(override))
     return [path for path in paths if path.is_file()]
 
 
@@ -66,12 +72,13 @@ def _missing(path: Path, char: str) -> bool:
     return bytes(font.getmask(char)) == bytes(font.getmask("\U0010ffff"))
 
 
-def _choose(text: str, *, bold=False):
+def _choose(text: str, *, bold=False, style=""):
     chars = {c for c in text if not c.isspace()}
     choices = _fonts()
-    if not os.environ.get("AINIEE_MANGA_FONT") and re.search(r"[ぁ-ヿ]", text):
+    override = os.environ.get("AINIEE_MANGA_FONT")
+    if not override and _KANA.search(text):
         choices = sorted(choices, key=lambda p: p.name not in {"YuGothM.ttc", "msgothic.ttc"})
-    if bold and not os.environ.get("AINIEE_MANGA_FONT"):
+    if bold and not override:
         weighted = []
         for path in choices:
             variant = _BOLD_FACES.get(path.name)
@@ -79,7 +86,11 @@ def _choose(text: str, *, bold=False):
                 weighted.append(path.with_name(variant))
             weighted.append(path)
         choices = weighted
-    for path in choices:
+    if override and Path(override).is_file():
+        choices = [Path(override), *choices]
+    elif style:
+        choices = [*preferred_fonts(style), *choices]
+    for path in dict.fromkeys(choices):
         try:
             if not any(_missing(path, c) for c in chars):
                 return path
@@ -166,20 +177,49 @@ def _break_lines(paragraph, measure, frame, step, gap, size, contour, prefer_col
     return best
 
 
-def _vertical_glyph(path, font, unit, chunk, japanese):
+@lru_cache(maxsize=64)
+def _comma_face(path, size):
+    """Use a distinct comma head and tail in place of YaHei's slash-shaped glyph."""
+    for name in ("NotoSansSC-VF.ttf", "simhei.ttf", "simsun.ttc"):
+        candidate = path.with_name(name)
+        try:
+            if not candidate.is_file() or _missing(candidate, "，"):
+                continue
+            font = ImageFont.truetype(str(candidate), size)
+            if name == "NotoSansSC-VF.ttf":
+                font.set_variation_by_axes([700 if path.name == "msyhbd.ttc" else 400])
+            return font
+        except (OSError, ValueError, AttributeError):
+            continue
+    return None
+
+
+def _vertical_glyph(path, font, unit, chunk, japanese, chinese):
     display = chunk if unit.pair else chunk.translate(_VERTICAL)
+    if chinese and unit.pair:
+        display = chunk.translate(_NARROW_MARKS)
+    if chinese and chunk in ("，", "︐") and path.name in _YAHEI and not os.environ.get("AINIEE_MANGA_FONT"):
+        comma = _comma_face(path, round(font.size * 0.88))
+        if comma:
+            return "，", comma, False, True
     if display != chunk and any(_missing(path, c) for c in display):
         display = chunk
     left, t, r, b = font.getbbox(display)
     turn = unit.turn or (display in "ー―—…‥" and r - left > 2 * (b - t))
-    punct = display in "、。，︐︒︑" and (japanese or chunk in "、。，")
+    punct = display in "、。，︐︒︑" and (japanese or chinese or chunk in "、。，")
     return display, font, turn, punct
 
 
 def _metrics(paragraph, path, size, japanese):
     font = _font(path, size)
+    # Preserve the em advance, including at zero tracking. Full-bleed YaHei
+    # glyphs need a small bearing at the head and foot of each upright cell.
+    body = font
+    if paragraph.vertical and paragraph.chinese and path.name in _YAHEI:
+        body = _font(path, round(size * 0.93))
     units, text = paragraph.units, paragraph.text
     advances = [0]
+    trims = [0] * (len(units) + 1)
     glyphs = []
     step = size
     top, bottom = font.getmetrics()[0], 0
@@ -190,7 +230,10 @@ def _metrics(paragraph, path, size, japanese):
             advances.append(advances[-1])
             continue
         if paragraph.vertical:
-            display, face, rotate, punct = _vertical_glyph(path, font, unit, chunk, japanese)
+            upright = body if chunk.isalpha() and east_asian_width(chunk[0]) in "WF" else font
+            display, face, rotate, punct = _vertical_glyph(
+                path, upright, unit, chunk, japanese, paragraph.chinese
+            )
             if unit.pair:
                 while face.size > 4 and face.getlength(display) > size:
                     face = _font(path, face.size - 1)
@@ -201,7 +244,15 @@ def _metrics(paragraph, path, size, japanese):
             if punct:
                 visible = face.getmask(display, mode="L").getbbox()
                 if visible:
-                    length = max((size + 1) // 2, visible[3] - visible[1] + size // 5)
+                    ink = visible[3] - visible[1]
+                    # Reserve space above the mark even in a short column. Only
+                    # its trailing white space is available for end trimming.
+                    if paragraph.chinese:
+                        compact = max((size + 1) // 2, ink + round(size * _MARK_INSET))
+                        length = max(compact, round(size * 0.82))
+                        trims[len(advances)] = length - compact
+                    else:
+                        length = max((size + 1) // 2, ink + size // 5)
         else:
             _, t, _, b = font.getbbox(chunk)
             if b > t:
@@ -212,13 +263,13 @@ def _metrics(paragraph, path, size, japanese):
         step = max(size, bottom - top)
 
     def measure(a, b):
-        return advances[b] - advances[a]
+        return advances[b] - advances[a] - (trims[b] if b > a else 0)
 
-    return step, measure, glyphs, (step - bottom - top) // 2
+    return step, measure, glyphs, (step - bottom - top) // 2, advances
 
 
 def _draw(paragraph, path, size, bounds, metrics, plan):
-    step, measure, glyphs, baseline = metrics
+    step, measure, glyphs, baseline, advances = metrics
     _, rows, bands = plan
     alpha = Image.new("L", bounds)
     lines = []
@@ -248,16 +299,18 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
                     glyph = glyph.transpose(Image.Transpose.ROTATE_270)
                 # Font bearings may include the full baseline below a short
                 # horizontal stroke. Centre the painted glyph in its cell.
-                visible = glyph.getbbox() if paragraph.measured or punct else None
+                visible = glyph.getbbox() if paragraph.measured or paragraph.chinese or punct else None
                 if visible:
                     glyph = glyph.crop(visible)
-                height = int(measure(j, j + 1))
+                offset = advances[j] - advances[a]
+                height = strip.height - offset if j + 1 == b else advances[j + 1] - advances[j]
                 if glyph.height > height or glyph.width > step:
                     return None
                 dx, dy = (step - glyph.width) // 2, (height - glyph.height) // 2
                 if punct:
-                    dx, dy = max(0, step - glyph.width - size // 10), min(size // 10, height - glyph.height)
-                strip.paste(glyph, (dx, int(measure(a, j)) + dy))
+                    inset = round(size * _MARK_INSET) if paragraph.chinese else size // 10
+                    dx, dy = max(0, step - glyph.width - inset), min(inset, height - glyph.height)
+                strip.paste(glyph, (dx, offset + dy))
         else:
             chunk = text[start:end].replace("\t", " ")
             font = _font(path, size)
@@ -275,6 +328,11 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
             return None
         box = strip.getbbox()
         if box:
+            if paragraph.chinese and not paragraph.vertical and not paragraph.align_left:
+                # A full-width closing mark often leaves half a cell of blank
+                # space. Centre on ink without leaving the fitted band.
+                centered = along + (space - box[0] - box[2]) // 2
+                x = max(along, min(centered, along + space - strip.width))
             alpha.paste(strip, (x, y))
             lines.append(
                 {
@@ -296,6 +354,43 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
     return alpha
 
 
+def _center_ink(alpha, mask):
+    """Nudge the visible block towards the safe area centroid without moving individual lines."""
+    import numpy as np
+
+    left, top, right, bottom = alpha.getbbox()
+    limit = round(alpha.info["font_size"] * 0.4)
+
+    def offset(axis, midpoint):
+        profile = np.count_nonzero(mask, axis=axis)
+        center = np.average(np.arange(len(profile)), weights=profile) + 0.5
+        return max(-limit, min(limit, round(center - midpoint)))
+
+    dx = offset(0, (left + right) / 2)
+    dy = offset(1, (top + bottom) / 2)
+    lines = alpha.info["lines"]
+    while dx or dy:
+        for line in lines:
+            x, y = line["origin"]
+            a, t, r, b = line["ink"]
+            if min(x + dx, y + dy, a + dx - 1, t + dy - 1) < 0:
+                break
+            if r + dx >= alpha.width or b + dy >= alpha.height:
+                break
+            if not mask[t + dy - 1 : b + dy + 1, a + dx - 1 : r + dx + 1].all():
+                break
+        else:
+            ink = alpha.crop((left, top, right, bottom))
+            alpha.paste(0, (left, top, right, bottom))
+            alpha.paste(ink, (left + dx, top + dy))
+            for line in lines:
+                x, y = line["origin"]
+                a, t, r, b = line["ink"]
+                line.update(origin=(x + dx, y + dy), ink=(a + dx, t + dy, r + dx, b + dy))
+            return
+        dx, dy = int(dx / 2), int(dy / 2)
+
+
 def lettering(
     text: str,
     bounds: tuple[int, int],
@@ -309,6 +404,7 @@ def lettering(
     contour=None,
     source: SourceTypography | None = None,
     balance=False,
+    face_style="",
 ) -> Image.Image:
     w, h = bounds
     if fixed and not preferred:
@@ -318,11 +414,13 @@ def lettering(
     vertical = direction == "vertical" or (
         direction == "auto" and h > w * 1.35 and any(east_asian_width(c) in "WF" for c in text)
     )
-    path = _choose(text, bold=bool(source and source.bold))
     japanese = language.casefold() in {"ja", "ja-jp", "japanese", "日本語", "日语", "日語"} or bool(
-        re.search(r"[ぁ-ヿ]", text)
+        _KANA.search(text)
     )
-    paragraph = Paragraph(text, vertical, protected, measured=source is not None)
+    chinese = not japanese and not re.search(r"[가-힣]", text) and bool(re.search(r"[㐀-鿿]", text))
+    paragraph = Paragraph(text, vertical, protected, measured=source is not None, chinese=chinese)
+    style = face_style if paragraph.chinese else ""
+    path = _choose(text, bold=style == "emphasis" or bool(source and source.bold), style=style)
     balance = balance and not fixed and paragraph.cjk and len(text) <= 80 and not re.search(r"[\r\n]", text)
     source_gap = source.column_gap if source and vertical and contour else 0
     prefer_columns = balance and source_gap > 0 and paragraph.content[-1] >= 6
@@ -333,7 +431,10 @@ def lettering(
 
     def attempt(size):
         metrics = _metrics(paragraph, path, size, japanese)
-        gap = max(1, (round(size * 0.20) if vertical else size // 8) + spacing)
+        leading = round(size * 0.20) if vertical else size // 8
+        if paragraph.chinese:
+            leading = round(size * 1.20) - metrics[0]
+        gap = max(1, leading + spacing)
         plan = _break_lines(paragraph, metrics[1], frame, metrics[0], gap, size, contour, prefer_columns)
         if plan and source_gap > 0.2 and not spacing and len(plan[1]) == 2:
             wider = round(size * min(0.45, source_gap))
@@ -382,4 +483,6 @@ def lettering(
                 else:
                     alpha.close()
     best.info["fit_size"] = largest
+    if balance and paragraph.chinese and contour and not paragraph.align_left:
+        _center_ink(best, contour[0])
     return best

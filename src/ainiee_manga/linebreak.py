@@ -4,9 +4,9 @@ import re
 from dataclasses import dataclass
 from unicodedata import category
 
-_OPEN = frozenset("（《〈「『【“‘([{︵﹁﹃")
+_OPEN = frozenset("（《〈「『【“‘([{︵﹁﹃︽︿︻")
 _CLOSE = frozenset(
-    "—―–，。、？！：；…）》〉」』】”’!?.:;,)]}︐︒︑︕︖︓︔︶﹂﹄ーぁぃぅぇぉっゃゅょァィゥェォッャュョ"
+    "—―–，。、？！：；…）》〉」』】”’!?.:;,)]}︐︒︑︕︖︓︔︶﹂﹄︾﹀︼ーぁぃぅぇぉっゃゅょァィゥェォッャュョ"
 )
 _KEEP = re.compile(
     r"\d+(?:[.,:/]\d+)*(?:[ \u00a0]?(?:[a-zA-Z°]+|[%％℃]|公里|公斤|千米|厘米|分钟|小時|小时|[年月日时時分秒岁歳元円人個个米克話话]))?"
@@ -111,12 +111,13 @@ def _costs(text, protected):
 
 
 class Paragraph:
-    def __init__(self, text, vertical=False, protected=(), *, measured=False):
+    def __init__(self, text, vertical=False, protected=(), *, measured=False, chinese=False):
         self.text = text
         self.units = list(_units(text, vertical))
         self.costs = _costs(text, protected)
         self.vertical = vertical
         self.measured = measured
+        self.chinese = chinese
         self.fields = set()
         if not vertical and structured(text):
             for match in _FIELD.finditer(text):
@@ -149,6 +150,8 @@ class Paragraph:
             return 1.5
         if a.isspace() or a in _CLOSE or b in _OPEN:
             return 0
+        if self.isolates_character(end):
+            return 1.6
         if b in "们們的吧啊吗嗎嘛呀呢啦哦" or (
             b == "了" and (i + 1 == len(self.text) or self.text[i + 1] in _CLOSE)
         ):
@@ -158,6 +161,14 @@ class Paragraph:
         if a in "们們的了和与在去到是就也都把被" or b in "看听说想要让给从向对但却又还再":
             return 0.08
         return 0.35
+
+    def isolates_character(self, end):
+        """Avoid leaving one character between a column break and a nearby pause."""
+        if not self.chinese or end == len(self.units) or end in self.pauses:
+            return False
+        return (end + 2 in self.pauses and self.content[end + 1] > self.content[end]) or (
+            end - 1 in self.pauses and self.content[end] > self.content[end - 1]
+        )
 
     def weak_line(self, start, end):
         if not self.cjk or self.content[end] - self.content[start] != 1:
@@ -173,6 +184,7 @@ class Paragraph:
         if len(rows) < 2:
             return 0, 0
         weak = sum(self.weak_line(a, b) for a, b in rows)
+        weak += sum(self.isolates_character(b) for _, b in rows[:-1])
         pauses = sum(b in self.pauses for _, b in rows[:-1])
         missed = min(len(self.pauses), len(rows) - 1) - pauses
         return weak, missed + int(len(self.units) <= 5 and self.text[-1] not in "ー―—")
