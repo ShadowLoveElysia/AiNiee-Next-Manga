@@ -45,6 +45,7 @@ class Capabilities(Model):
     can_edit_layout: bool = True
     layered_preview: bool = True
     unattended: bool = True
+    lettering_options: bool = True
     precise_layout: bool = True
     job_recovery: bool = True
     region_editing: bool = True
@@ -128,6 +129,15 @@ def check_region(box, page):
         if x < right and y < bottom and r > left and b > t:
             if item.locked or marked(item, (size.width, size.height)):
                 raise DomainError("SCRIPT_LOCK_CONFLICT", "The region overlaps protected text", 409)
+
+
+FontPreset = Literal["auto", "rounded", "sans", "serif", "handwriting", "pop"]
+Punctuation = Literal["breaks", "original", "compact"]
+
+
+class LetteringOptions(Model):
+    font: FontPreset = "auto"
+    punctuation: Punctuation = "breaks"
 
 
 class LayoutStyle(Model):

@@ -76,7 +76,11 @@ $first = $volume.pages[0]
 
 中文嵌字默认不另加字距，横排行距与竖排列距以字号的 120% 为基准。原稿双列间距和手动间距仍可调整。竖排微软雅黑的汉字在原字格内留出少量空白，逗号优先使用本机带弯尾的字形。参考 [fushi-layout 的标点分类](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/text/cjk_spacing.rs)和[竖排行末处理](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/layout/vertical_line.rs)，本地排版分别计算行内和行末的标点占位，优先避免在停顿前后拆出单字。短句自动排版在气泡安全范围内按可见字形整体居中。
 
-自动选字会结合文字类型、已有语气标记和清字前的笔画方向。手写判断依赖原稿遮罩，斜排、低分辨率或装饰字可能误判。手写文字优先尝试本机楷体，旁白优先宋体，内心独白优先细黑体。没有能覆盖整段的对应字体时回退到常规选字。锁定、手动排字框和指定字号不触发风格推断。可将 `AINIEE_MANGA_FONT_DIALOGUE`、`AINIEE_MANGA_FONT_EMPHASIS`、`AINIEE_MANGA_FONT_HANDWRITING`、`AINIEE_MANGA_FONT_THOUGHT`、`AINIEE_MANGA_FONT_NARRATION` 或 `AINIEE_MANGA_FONT_EFFECT` 设为本地字体路径。全局 `AINIEE_MANGA_FONT` 优先。不会下载字体或自动改写已有成品。
+中文对白默认匹配原稿字重、文字用途和已有语气。整页统一圆黑体可用 `--font-preset rounded`，也可选择 `auto`、`sans`、`serif`、`handwriting` 或 `pop`。默认 `--punctuation breaks` 在换行或换列时隐藏逗号。选择 `original` 保留标点，选择 `compact` 还会隐藏末尾的中文逗号和句号。锁定、手动排字框与指定字号优先。
+
+随附 [4 个开源字体家族及其许可](src/ainiee_manga/fonts/NOTICE.md)，无需系统安装。全局 `AINIEE_MANGA_FONT` 或各用途的 `AINIEE_MANGA_FONT_DIALOGUE`、`AINIEE_MANGA_FONT_EMPHASIS`、`AINIEE_MANGA_FONT_HANDWRITING`、`AINIEE_MANGA_FONT_THOUGHT`、`AINIEE_MANGA_FONT_NARRATION`、`AINIEE_MANGA_FONT_EFFECT` 可指定本机字体。缺字时尝试其他字体。手写、语气与标题判断仍需抽查。
+
+本地 Hayai 自动修复会检查横排列表、分离注音、按分格补检未覆盖的日文批注。小字需多次识别一致。署名和背景过于复杂的图案字可保留原图。清字时保护跨越裁片的画线，并按网点周期寻找可复用的背景。
 
 竖排先找各列都能开始的位置，再按各自剩余高度断行。原稿有多列时，较长的译文优先试排多列。参考 [MTU 的单字行与标点评分](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/rendering/auto_linebreak.py#L85-L122)及[中文后缀处理](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/rendering/chinese_linebreak.py#L547-L585)，中日文短对白最多再试三个相近字号，尽量让句尾助词跟随正文。使用本地规则，无需下载分词模型。保留人工换行、指定字号和手动排字区，不会改写译文。多行项目符号列表优先左对齐。
 

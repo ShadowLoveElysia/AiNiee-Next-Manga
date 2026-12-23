@@ -18,6 +18,7 @@ _VERTICAL = str.maketrans(
     "，。、！？：；（）「」『』…—《》〈〉【】", "︐︒︑︕︖︓︔︵︶﹁﹂﹃﹄︙︱︽︾︿﹀︻︼"
 )
 _NARROW_MARKS = str.maketrans("！？", "!?")
+_WAVES = {"～", "〜", "~"}
 # The middle dot U+30FB is also a bullet in translated Chinese lists.
 _KANA = re.compile(r"[ぁ-ゖゝ-ゟァ-ヺヽ-ヿ]")
 _YAHEI = {"msyh.ttc", "msyhbd.ttc", "msyhl.ttc"}
@@ -72,7 +73,7 @@ def _missing(path: Path, char: str) -> bool:
     return bytes(font.getmask(char)) == bytes(font.getmask("\U0010ffff"))
 
 
-def _choose(text: str, *, bold=False, style=""):
+def _choose(text: str, *, bold=False, style="", bundled=False):
     chars = {c for c in text if not c.isspace()}
     choices = _fonts()
     override = os.environ.get("AINIEE_MANGA_FONT")
@@ -88,8 +89,8 @@ def _choose(text: str, *, bold=False, style=""):
         choices = weighted
     if override and Path(override).is_file():
         choices = [Path(override), *choices]
-    elif style:
-        choices = [*preferred_fonts(style), *choices]
+    elif style or bundled:
+        choices = [*preferred_fonts(style, bundled), *choices]
     for path in dict.fromkeys(choices):
         try:
             if not any(_missing(path, c) for c in chars):
@@ -196,8 +197,16 @@ def _comma_face(path, size):
 
 def _vertical_glyph(path, font, unit, chunk, japanese, chinese):
     display = chunk if unit.pair else chunk.translate(_VERTICAL)
+    if chunk in _WAVES and (chinese or japanese):
+        # The font's horizontal wave keeps its shape when rotated. An em dash
+        # or a wavy underline would change the character and its bearings.
+        return chunk, font, True, False
+    if chinese and chunk in ("・・・", "...", "···") and not _missing(path, "︙"):
+        return "︙", font, False, False
     if chinese and unit.pair:
         display = chunk.translate(_NARROW_MARKS)
+    elif chinese and chunk in ("!", "?"):
+        display = ("！" if chunk == "!" else "？").translate(_VERTICAL)
     if chinese and chunk in ("，", "︐") and path.name in _YAHEI and not os.environ.get("AINIEE_MANGA_FONT"):
         comma = _comma_face(path, round(font.size * 0.88))
         if comma:
@@ -258,6 +267,8 @@ def _metrics(paragraph, path, size, japanese):
             if b > t:
                 top, bottom = min(top, t), max(bottom, b)
             length = font.getlength(chunk)
+        if len(advances) in paragraph.hidden:
+            trims[len(advances)] = length
         advances.append(advances[-1] + length)
     if not paragraph.vertical:
         step = max(size, bottom - top)
@@ -285,10 +296,11 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
         if a == b:
             continue
         start, end = units[a].start, units[b - 1].end
+        visible_end = units[b - 1].start if b in paragraph.hidden else end
         if paragraph.vertical:
             x, y = cross, start_y
             strip = Image.new("L", (step, int(measure(a, b))))
-            for j in range(a, b):
+            for j in range(a, b - int(b in paragraph.hidden)):
                 chunk, font, rotate, punct = glyphs[j]
                 left, t, r, bot = font.getbbox(chunk)
                 if r == left or bot == t:
@@ -312,7 +324,7 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
                     dx, dy = max(0, step - glyph.width - inset), min(inset, height - glyph.height)
                 strip.paste(glyph, (dx, offset + dy))
         else:
-            chunk = text[start:end].replace("\t", " ")
+            chunk = text[start:visible_end].replace("\t", " ")
             font = _font(path, size)
             left, t, r, bot = font.getbbox(chunk)
             if r - left > space or t + baseline < 0 or bot + baseline > step:
@@ -338,6 +350,7 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
                 {
                     "start": start,
                     "end": end,
+                    **({"display_end": visible_end} if visible_end != end else {}),
                     "origin": (x, y),
                     "ink": (x + box[0], y + box[1], x + box[2], y + box[3]),
                 }
@@ -405,6 +418,8 @@ def lettering(
     source: SourceTypography | None = None,
     balance=False,
     face_style="",
+    punctuation="original",
+    bundled=False,
 ) -> Image.Image:
     w, h = bounds
     if fixed and not preferred:
@@ -417,10 +432,29 @@ def lettering(
     japanese = language.casefold() in {"ja", "ja-jp", "japanese", "日本語", "日语", "日語"} or bool(
         _KANA.search(text)
     )
-    chinese = not japanese and not re.search(r"[가-힣]", text) and bool(re.search(r"[㐀-鿿]", text))
-    paragraph = Paragraph(text, vertical, protected, measured=source is not None, chinese=chinese)
+    zh_target = language.casefold().replace("_", "-").split("-")[0] in {
+        "zh",
+        "chinese",
+        "traditional chinese",
+        "中文",
+        "简体中文",
+        "繁體中文",
+    }
+    chinese = (
+        not japanese
+        and not re.search(r"[가-힣]", text)
+        and (bool(re.search(r"[㐀-鿿]", text)) or (zh_target and not any(c.isalpha() for c in text)))
+    )
+    paragraph = Paragraph(
+        text, vertical, protected, measured=source is not None, chinese=chinese, punctuation=punctuation
+    )
     style = face_style if paragraph.chinese else ""
-    path = _choose(text, bold=style == "emphasis" or bool(source and source.bold), style=style)
+    path = _choose(
+        text,
+        bold=style == "emphasis" or bool(source and source.bold),
+        style=style,
+        bundled=bundled and chinese,
+    )
     balance = balance and not fixed and paragraph.cjk and len(text) <= 80 and not re.search(r"[\r\n]", text)
     source_gap = source.column_gap if source and vertical and contour else 0
     prefer_columns = balance and source_gap > 0 and paragraph.content[-1] >= 6

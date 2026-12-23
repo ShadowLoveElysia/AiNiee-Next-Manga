@@ -88,7 +88,9 @@ def _repair(
     item=None,
 ):
     try:
-        removal = repair.plan(tile, original, box, detected, support=support)
+        removal = repair.plan(
+            tile, original, box, detected, support=support, note=bool(item and item.tone == "手写")
+        )
     except DomainError as exc:
         if item:
             exc.details.setdefault("item_id", item.item_id)
@@ -99,12 +101,16 @@ def _repair(
     return removal.ink, removal.em, removal.mode != "solid", removal.mask
 
 
-def compose_page(original, items, direction, checkpoint, *, plan=None, language="", checks=None):
+def compose_page(
+    original, items, direction, checkpoint, *, plan=None, language="", checks=None, lettering=None
+):
     if plan is None:
         plan = {}
     from .layers import prepare, flatten
 
     paper = prepare(original, items, checkpoint, checks=checks)
+    if lettering:
+        paper.lettering = lettering
     result, printed = flatten(paper, items, direction, checkpoint, plan, language=language)
     return paper.clean, result, any(style[2] for style in paper.styles.values()), printed
 
@@ -262,7 +268,14 @@ def render_traditional(run, page, conflicts=()):
         for item_id in job.source_checks.get(page.id, {}).get("shortened", []):
             checks.repairs[item_id].append("shorten")
         clean, result, textured, printed = compose_page(
-            original, page.script.items, mode.direction, check, plan=plan, language=language, checks=checks
+            original,
+            page.script.items,
+            mode.direction,
+            check,
+            plan=plan,
+            language=language,
+            checks=checks,
+            lettering=mode.lettering,
         )
         with clean, result:
             check()

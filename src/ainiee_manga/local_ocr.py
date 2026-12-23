@@ -1,6 +1,7 @@
 """Local text detection and recognition on normalized page coordinates."""
 
 import os
+import re
 from collections.abc import Callable
 from functools import lru_cache
 from importlib.util import find_spec
@@ -57,13 +58,60 @@ def _detect(tile, regions_only=False):
 
 
 def _margin_label(image, box, text):
-    """Identify isolated folios and headings separated from the artwork by a panel rule."""
+    """Protect isolated folios and marginal labels until local OCR can identify a heading."""
     x, y, r, b = box
     w, h = image.size
     if y > h * 0.94 and (r < w * 0.22 or x > w * 0.78) and r - x < w * 0.075 and b - y < h * 0.04:
         left, right = (0, w // 2) if x < w // 2 else (w // 2, w)
         return (not text or text.isdecimal()) and _panel_rule(image, max(0, y - h // 18), y, left, right)
     return b < h * 0.07 and r - x > 4 * (b - y) and _panel_rule(image, b, min(h, b + h // 35))
+
+
+def read_token(image):
+    """Run only the RapidOCR recognition head on an already isolated crop."""
+    import numpy as np
+
+    try:
+        with _LOCK:
+            rows, _ = _engine()(
+                np.asarray(image.convert("RGB"))[:, :, ::-1].copy(), use_det=False, use_cls=False
+            )
+        if rows and len(rows) == 1:
+            return rows[0][0].strip(), float(rows[0][1])
+    except Exception as exc:
+        raise DomainError("OCR_FAILED", "Local token verification failed", 422) from exc
+    return "", 0.0
+
+
+def _heading(image, box, text):
+    x, _, r, b = box
+    w, h = image.size
+    return (
+        b < h * 0.07
+        and abs(x + r - w) < w * 0.35
+        and 2 <= len(text) <= 64
+        and re.search(r"[㐀-鿿ぁ-ヺ]{2}", text)
+        and not re.search(
+            r"[@＠©]|https?://|www\.|転載|翻印|版权|版權|禁止|出版|発売|连载|配信|[0-9]{5}", text, re.I
+        )
+        and not peripheral(box, image.size, text)
+    )
+
+
+def _credits(image, box, text):
+    x, y, r, b = box
+    w, h = image.size
+    if not (r <= w * 0.18 or x >= w * 0.82 or y >= h * 0.88 or b <= h * 0.10):
+        return False
+    if (
+        y >= h * 0.92
+        and x >= w * 0.72
+        and b - y <= 0.06 * h
+        and re.fullmatch(r"[A-Za-z][a-zA-Z .-]{3,35}\s*[㐀-鿿]{2,6}", text.strip())
+    ):
+        return True
+    roles = re.findall(r"原作|漫画|漫畫|作画|作畫|キャラ|イラスト|著者|角色设计|角色設計", text)
+    return len(set(roles)) >= 2 or bool(re.search(r"(?:原作|作画|著者|漫画)\s*[／/:：]", text))
 
 
 def _panel_rule(image, top, bottom, left=0, right=None):
@@ -276,7 +324,10 @@ def recognize(
     for_layout: bool = True,
     detect_blocks: bool = False,
     edge: bool = False,
+    review: bool = False,
 ) -> VisionPage:
+    from . import source_review
+
     items = []
     instances = None
     if detect_blocks and read_crop is not None:
@@ -287,19 +338,22 @@ def recognize(
         blocks = _regions(
             image, language, checkpoint, regions_only=read_crop is not None, detect_blocks=detect_blocks
         )
-        row_map = {}
+        region_map = {}
     else:
         blocks = highres.ordered_blocks(instances, language)
-        row_map = {it.bounds: it.lines for it in instances if it.lines}
+        region_map = {it.bounds: it for it in instances if it.role == "text"}
         if len(blocks) > 1000:
             raise DomainError("OCR_LIMIT", "Too many text regions", 422)
     for box, text in blocks:
         mark = peripheral(box, image.size, text) or _margin_label(image, box, text)
-        lines = row_map.get(box)
+        region = region_map.get(box)
+        lines = region.lines if region else ()
         if for_layout and not mark and not lines:
             box = _adjacent_punctuation(image, box)
         if lines and not mark:
             text = _read_rows(image, lines, read_crop, checkpoint)
+            if review and for_layout:
+                text = source_review.review_list(image, lines, text, read_crop, checkpoint)
         if read_crop is not None and not text:
             if checkpoint:
                 checkpoint()
@@ -310,6 +364,10 @@ def recognize(
                 # Only local recognition gets context pixels. Cloud crops retain the exact authorized box.
                 x, y, r, b = box
                 crop_box = max(0, x - 6), max(0, y - 6), min(image.width, r + 6), min(image.height, b + 6)
+                if review and for_layout:
+                    body = source_review.ruby_body(image, box, language)
+                    if body != box:
+                        crop_box = body
             with image.crop(crop_box) as cropped:
                 if mark and not detect_blocks:
                     # Marginal text never goes to a cloud crop reader.
@@ -323,7 +381,12 @@ def recognize(
             continue
         if len(text) > 16384:
             raise DomainError("OCR_LIMIT", "Text block too long", 422)
-        mark = mark or peripheral(box, image.size, text)
+        heading = detect_blocks and for_layout and mark and _heading(image, box, text)
+        if heading:
+            mark = False
+        credit = for_layout and _credits(image, box, text)
+        artwork = review and for_layout and not mark and source_review.protected_art(image, region, text)
+        mark = mark or credit or artwork or peripheral(box, image.size, text)
         if for_layout and not mark and not lines:
             box = _lettering_area(image, box)
         items.append(
@@ -332,7 +395,8 @@ def recognize(
                 approx_bbox=box,
                 source_text=text,
                 is_mark=mark,
-                block_type="narration" if lines else "dialogue",
+                block_type="narration" if lines or heading else "dialogue",
+                tone="标题" if heading else "署名" if credit else "图案字" if artwork else "",
             )
         )
     return VisionPage(has_text=bool(items), items=items)

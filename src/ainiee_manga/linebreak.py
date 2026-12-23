@@ -6,7 +6,7 @@ from unicodedata import category
 
 _OPEN = frozenset("（《〈「『【“‘([{︵﹁﹃︽︿︻")
 _CLOSE = frozenset(
-    "—―–，。、？！：；…）》〉」』】”’!?.:;,)]}︐︒︑︕︖︓︔︶﹂﹄︾﹀︼ーぁぃぅぇぉっゃゅょァィゥェォッャュョ"
+    "—―–，。、？！：；…）》〉」』】”’!?.:;,)]}︐︒︑︕︖︓︔︶﹂﹄︾﹀︼ー〜～ぁぃぅぇぉっゃゅょァィゥェォッャュョ"
 )
 _KEEP = re.compile(
     r"\d+(?:[.,:/]\d+)*(?:[ \u00a0]?(?:[a-zA-Z°]+|[%％℃]|公里|公斤|千米|厘米|分钟|小時|小时|[年月日时時分秒岁歳元円人個个米克話话]))?"
@@ -64,10 +64,19 @@ def _clusters(text):
         yield start, i
 
 
-def _units(text, vertical):
+def _units(text, vertical, chinese=False):
     ends = dict(_clusters(text))
     pos = 0
     while pos < len(text):
+        if (
+            vertical
+            and chinese
+            and text[pos : pos + 3] in ("・・・", "...", "···")
+            and ends[pos + 2] == pos + 3
+        ):
+            yield Unit(pos, pos + 3)
+            pos += 3
+            continue
         match = _LATIN.match(text, pos) if vertical else None
         if match and (match.end() in ends or match.end() == len(text)):
             group = match[0]
@@ -111,13 +120,27 @@ def _costs(text, protected):
 
 
 class Paragraph:
-    def __init__(self, text, vertical=False, protected=(), *, measured=False, chinese=False):
+    def __init__(
+        self, text, vertical=False, protected=(), *, measured=False, chinese=False, punctuation="original"
+    ):
         self.text = text
-        self.units = list(_units(text, vertical))
+        self.units = list(_units(text, vertical, chinese))
         self.costs = _costs(text, protected)
         self.vertical = vertical
         self.measured = measured
         self.chinese = chinese
+        self.hidden = set()
+        if chinese and punctuation != "original":
+            last = len(text.rstrip())
+            for i, unit in enumerate(self.units, 1):
+                c = text[unit.start : unit.end]
+                if unit.start == 0 or not text[unit.start - 1].isalnum():
+                    continue
+                if c in ("，", ",", "︐") and unit.end < last:
+                    if not (text[unit.start - 1].isdigit() and text[unit.end].isdigit()):
+                        self.hidden.add(i)
+                if punctuation == "compact" and unit.end == last and c in ("，", "。", "︐", "︒"):
+                    self.hidden.add(i)
         self.fields = set()
         if not vertical and structured(text):
             for match in _FIELD.finditer(text):

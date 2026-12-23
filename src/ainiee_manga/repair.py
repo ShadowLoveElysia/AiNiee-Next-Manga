@@ -119,11 +119,67 @@ def _tone_outline(tile, mask, tone):
     return Image.fromarray(pixels)
 
 
-def plan(tile, original, box, detected=None, *, support=None, offset=DEFAULT_OFFSET):
+def note_mask(original, box):
+    """Keep dark lettering isolated from artwork entering a recovered crop."""
+    import cv2
+    import numpy as np
+
+    x, y, r, b = box
+    w, h = r - x, b - y
+    if min(w, h) > 96 or max(w, h) > 640 or min(x, y, original.width - r, original.height - b) < 6:
+        return None
+    with original.crop((x - 6, y - 6, r + 6, b + 6)) as region:
+        gray = np.array(region.convert("L"))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats((gray < 135).astype(np.uint8))
+    if count > 512:
+        return None
+    keep = np.zeros(count, bool)
+    for i, (a, t, width, height, area) in enumerate(stats[1:], 1):
+        if min(a, t, w + 12 - a - width, h + 12 - t - height) < 2 or area < 5:
+            continue
+        if not (4 <= a and 4 <= t and a + width <= w + 8 and t + height <= h + 8):
+            continue
+        if width > 0.7 * w and height < 3 or height > 0.7 * h and width < 3:
+            continue
+        keep[i] = True
+    ink = keep[labels]
+    if not 0.035 <= ink.sum() / (w * h) <= 0.43:
+        return None
+    surrounding = (labels > 0) & ~ink
+    mask = cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8))
+    mask[surrounding] = 0
+    return Image.fromarray(255 * mask[6:-6, 6:-6])
+
+
+def _column_strokes(raw, support):
+    """Complete glyphs inside long margin columns without extending into ruling."""
+    import numpy as np
+    import cv2
+
+    ink = np.asarray(raw)
+    scope = np.asarray(support) > 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
+    if count > 4096:
+        return support
+    owned = np.bincount(labels[scope], minlength=count) > stats[:, 4] * 0.55
+    owned[0] = False
+    owned[labels[[0, -1], :]] = False
+    owned[labels[:, [0, -1]]] = False
+    owned &= (stats[:, 3] <= raw.width * 1.25) & (stats[:, 2] <= raw.width * 0.90)
+    return Image.fromarray(np.where(owned[labels], np.uint8(255), np.asarray(support)))
+
+
+def plan(tile, original, box, detected=None, *, support=None, offset=DEFAULT_OFFSET, note=False):
     from .traditional import _ink_style, _screen_tone
 
+    if note and support is None:
+        isolated = note_mask(original, box)
+        if isolated is not None:
+            return Removal(0, min(tile.size), isolated, None, "blocks")
     ink, em, solid, paper, raw = _ink_style(tile)
     if support is not None:
+        if solid and tile.height >= 6 * tile.width and offset >= DEFAULT_OFFSET:
+            support = _column_strokes(raw, support)
         from PIL import ImageChops
 
         strokes = ImageChops.darker(raw, support.filter(ImageFilter.MaxFilter(5)))
@@ -155,6 +211,10 @@ def plan(tile, original, box, detected=None, *, support=None, offset=DEFAULT_OFF
                 pixels = refined
         mask = _expanded(Image.fromarray(pixels), offset)
     tone = _screen_tone(original, box) if ink == 0 else None
+    if tone is None and ink == 0 and support is not None:
+        from .screen import periodic_fill
+
+        tone = periodic_fill(tile, mask)
     if tone is not None:
         screen = Image.fromarray(tone)
         if support is None and offset == DEFAULT_OFFSET:

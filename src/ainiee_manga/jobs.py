@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import Field
 
 from .errors import DomainError
-from .models import FailureInfo, Digest, Id, JobState, JobSummary, Model, Nonempty
+from .models import FailureInfo, Digest, Id, JobState, JobSummary, Model, Nonempty, LetteringOptions
 from .planning import Transcript
 from .storage import encode, identifier, now
 
@@ -33,6 +33,7 @@ def _check_control(conn, job_id):
 
 
 class Traditional(Model):
+    lettering: LetteringOptions | None = Field(default=None, exclude_if=lambda x: x is None)
     ocr: Literal["rapidocr", "hayai", "cloud_ocr", "vision"] = "rapidocr"
     direction: Literal["auto", "horizontal", "vertical"] = "auto"
     workflow: Literal["manual", "smart", "auto"] = Field(default="manual", exclude_if=lambda x: x == "manual")

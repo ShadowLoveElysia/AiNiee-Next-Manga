@@ -18,7 +18,8 @@ _UPRIGHT = {vertical: regular for regular, vertical in _VERTICAL.items()}
 
 
 def _printed_text(text):
-    return normalize("NFC", text).translate(_UPRIGHT).translate(_PUNCTUATION)
+    text = normalize("NFC", text).translate(_UPRIGHT).translate(_PUNCTUATION)
+    return text.replace("・・・", "…").replace("···", "…").replace("...", "…")
 
 
 def matches_layout(item, plan, seen):
@@ -34,7 +35,7 @@ def matches_layout(item, plan, seen):
     for line in plan["lines"]:
         if expected[end : line["start"]].strip():
             return False
-        parts.append(expected[line["start"] : line["end"]])
+        parts.append(expected[line["start"] : line.get("display_end", line["end"])])
         end = line["end"]
     return (
         bool(parts)
@@ -170,7 +171,7 @@ class PageChecks:
                         parts = local_ocr.recognize(padded, "", self.checkpoint, for_layout=False).items
                         seen = "".join(part.source_text for part in parts)
             if not seen or _printed_text(seen.strip()) != _printed_text(
-                item.target_text[line["start"] : line["end"]]
+                item.target_text[line["start"] : line.get("display_end", line["end"])]
             ):
                 return False
         return True
@@ -213,6 +214,10 @@ def verify_source(image, language, observed, checkpoint, ocr):
         return observed, False
     text = [it for it in instances or () if it.role == "text"]
     bubbles = [it for it in instances or () if it.role == "bubble"]
+    if instances and ocr == "hayai" and observed.items:
+        from .source_review import recover_notes
+
+        observed = recover_notes(image, language, observed, instances, checkpoint)
     if observed.items and not any(
         not any(_contains_center(b, it.approx_bbox) for it in observed.items) for b in bubbles
     ):
@@ -336,6 +341,8 @@ def shorten_dialogue(run, page, script, transcript, history):
     with working(run.project, page.source) as original:
         try:
             paper = prepare(original, script.items, check)
+            if mode.lettering:
+                paper.lettering = mode.lettering
         except DomainError as exc:
             if exc.code not in {"BACKGROUND_COMPLEX", "TEXT_OVERFLOW"}:
                 raise

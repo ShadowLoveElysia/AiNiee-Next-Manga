@@ -112,7 +112,7 @@ def recognition_revision(ocr, *, edge=False):
         paths.extend(hayai._MODEL.glob("*"))
         detector = _model(HIGHRES)
         if detector:
-            revisions.extend(["highres-list-margins", edge])
+            revisions.extend(["highres-source-review", edge])
         else:
             detector = _model("ctd")
         if detector:

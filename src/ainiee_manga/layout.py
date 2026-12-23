@@ -246,7 +246,19 @@ def _auto_direction(item, hint, language):
         return "horizontal"
 
 
-def fit(item, region, direction, preferred, size, hint="auto", *, language="", page_size=None, source=None):
+def fit(
+    item,
+    region,
+    direction,
+    preferred,
+    size,
+    hint="auto",
+    *,
+    language="",
+    page_size=None,
+    source=None,
+    lettering_options=None,
+):
     x, y, r, b = item.approx_bbox
     original = (x, y, r, b)
     balloon = None
@@ -256,7 +268,7 @@ def fit(item, region, direction, preferred, size, hint="auto", *, language="", p
             x, y, r, b = safe
     style = item.layout
     automatic = not item.locked and not (style and (style.bounds or style.font_size))
-    face_style = text_style(item, source) if automatic else ""
+    face_style = text_style(item, source, lettering_options) if automatic else ""
     auto_dialogue = automatic and item.block_type == "dialogue"
     if not auto_dialogue:
         source = None
@@ -291,6 +303,8 @@ def fit(item, region, direction, preferred, size, hint="auto", *, language="", p
         language=language,
         protected=(item.speaker,),
         face_style=face_style,
+        punctuation=lettering_options.punctuation if lettering_options and auto_dialogue else "original",
+        bundled=lettering_options is not None,
         source=source,
         balance=auto_dialogue,
     )

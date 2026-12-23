@@ -8,6 +8,7 @@ from .errors import DomainError
 from .layout import fit, measure_source, plan_areas
 from .typesetting import SourceTypography
 from .margins import keep, protect
+from .models import LetteringOptions
 
 
 @dataclass
@@ -17,6 +18,7 @@ class Paper:
     areas: dict
     sources: dict[str, SourceTypography] = field(default_factory=dict)
     checks: PageChecks | None = None
+    lettering: LetteringOptions = field(default_factory=LetteringOptions)
 
 
 def prepare(original, items, checkpoint, *, plate=None, checks=None):
@@ -28,6 +30,7 @@ def prepare(original, items, checkpoint, *, plate=None, checks=None):
     clean = (original if plate is None else plate).copy()
     styles = {}
     sources = {}
+    notes = set()
     area = 0
     for item in active:
         checkpoint()
@@ -40,6 +43,8 @@ def prepare(original, items, checkpoint, *, plate=None, checks=None):
         ):
             raise DomainError("TEXT_OVERFLOW", "Adjust text regions", details={"item_id": item.item_id})
         support = highres.support(instances, item.approx_bbox)
+        if item.tone == "手写" and support is None:
+            notes.add(item.item_id)
         with original.crop(item.approx_bbox) as tile:
             orientation, source = measure_source(tile, support)
             if source:
@@ -59,12 +64,23 @@ def prepare(original, items, checkpoint, *, plate=None, checks=None):
                 clean.paste(tile, (x, y), mask)
                 if checks:
                     checks.allowed.paste(255, item.approx_bbox, mask)
+            elif (
+                item.tone == "手写"
+                and support is None
+                and repair.note_mask(original, item.approx_bbox) is not None
+            ):
+                ink, em, textured = 0, min(tile.size), True
             else:
                 ink, em, solid, _, _ = _ink_style(tile)
                 textured = not solid
+            if item.item_id in notes:
+                orientation = "vertical" if b - y > r - x else "horizontal"
+                em = min(em or min(tile.size), round(min(tile.size) * 0.72))
             styles[item.item_id] = (ink, em, textured, orientation)
     protect(original, clean, items)
-    areas = plan_areas(clean, original, active, checkpoint, instances=instances) if active else {}
+    # A small note touching the rim must not split the main dialogue's safe area.
+    inside = [it for it in active if it.item_id not in notes]
+    areas = plan_areas(clean, original, inside, checkpoint, instances=instances) if inside else {}
     return Paper(clean, styles, areas, sources, checks)
 
 
@@ -92,6 +108,7 @@ def _fit_item(paper, item, direction, language, page_size=None):
         language=language,
         page_size=page_size,
         source=paper.sources.get(key),
+        lettering_options=paper.lettering,
     )
 
 

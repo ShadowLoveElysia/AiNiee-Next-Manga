@@ -215,6 +215,7 @@ class Pipeline:
                     lambda: self.journal.checkpoint(self.job),
                     detect_blocks=self.job.options.traditional.ocr == "hayai",
                     edge=edge,
+                    review=crosscheck and mode.ocr == "hayai",
                     read_crop={"hayai": hayai.read_crop, "cloud_ocr": self._read_crop}.get(
                         self.job.options.traditional.ocr
                     ),

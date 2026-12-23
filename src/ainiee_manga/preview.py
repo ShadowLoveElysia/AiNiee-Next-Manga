@@ -12,7 +12,7 @@ from .errors import DomainError
 from .jobs import exclusive
 from .layers import prepare, lettering_layers, flatten
 from .margins import keep
-from .models import SetScript, Model, PageScript, Revision, Id
+from .models import SetScript, Model, PageScript, Revision, Id, LetteringOptions
 from .planning import stale_pages, validate_positions
 from .rendering import working, _png
 from .review import _validated_script
@@ -22,6 +22,7 @@ _lock = Lock()
 
 
 class Draft(Model):
+    lettering: LetteringOptions = Field(default_factory=LetteringOptions)
     auto_repair: bool = Field(default=False, strict=True)
     expected_revision: Revision
     script: PageScript
@@ -29,6 +30,7 @@ class Draft(Model):
 
 
 class ComposeRequest(SetScript):
+    lettering: LetteringOptions = Field(default_factory=LetteringOptions, exclude=True)
     auto_repair: bool = Field(default=False, strict=True, exclude=True)
 
 
@@ -45,7 +47,7 @@ _backgrounds = OrderedDict()
 
 
 def _geometry(items, dims):
-    return tuple((i.item_id, i.approx_bbox, keep(i, dims)) for i in items)
+    return tuple((i.item_id, i.approx_bbox, keep(i, dims), i.tone == "手写") for i in items)
 
 
 def _paper(project, page, items, auto_repair=False):
@@ -106,6 +108,7 @@ def preview(project, page_id, body):
     page = _page(project, page_id, body)
     items = body.script.items
     key, paper = _paper(project, page, items, body.auto_repair)
+    paper.lettering = body.lettering
     patches = []
     letters = []
     if key != body.paper_key:
@@ -131,6 +134,7 @@ def save(project, page_id, body):
             raise DomainError("EDIT_CONFLICT", "Page is no longer editable")
         script = _validated_script(page, body)
         _, paper = _paper(project, page, script.items, getattr(body, "auto_repair", False))
+        paper.lettering = getattr(body, "lettering", paper.lettering)
         plan = {}
         result, _ = flatten(
             paper, script.items, "auto", lambda: None, plan, language=snapshot.project.target_language

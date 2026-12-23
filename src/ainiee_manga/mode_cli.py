@@ -1,11 +1,13 @@
 """Translation commands. The local workbench shares the same selection and start checks."""
 
 from pathlib import Path
+from typing import get_args
 
 from .assets import ingest_asset, is_link
 from .errors import DomainError
 from .jobs import Journal, Options, Traditional, exclusive, summaries
 from .planning import VisionPage, bind_observations, digest, stale_pages
+from .models import FontPreset, LetteringOptions, Punctuation
 from .providers import CloudProvider, require_credentials, vision_service
 from .rendering import audit_candidate, read_mask
 from .store import ProjectStore
@@ -16,6 +18,8 @@ def add_commands(project_command):
     run.add_argument("--engine", choices=["direct", "traditional"], default="direct")
     run.add_argument("--ocr", choices=["rapidocr", "hayai", "cloud_ocr", "vision"], default="rapidocr")
     run.add_argument("--direction", choices=["auto", "horizontal", "vertical"], default="auto")
+    run.add_argument("--font-preset", choices=get_args(FontPreset), default="auto")
+    run.add_argument("--punctuation", choices=get_args(Punctuation), default="breaks")
     run.add_argument("--no-auto-repair", action="store_true", help="disable local recovery passes")
     resume = project_command("resume", "continue a paused job from its receipts")
     resume.add_argument("job_id")
@@ -268,10 +272,18 @@ def execute(project: ProjectStore, args):
     if args.command == "audit":
         return audit_candidate(project, args.page_id, args.candidate_id)
     if args.command == "run":
-        if (args.direction != "auto" or args.ocr != "rapidocr") and args.engine != "traditional":
-            raise DomainError("OPTIONS_REQUIRED", "--direction requires --engine traditional", 422)
+        lettering = LetteringOptions(font=args.font_preset, punctuation=args.punctuation)
+        if (
+            args.direction != "auto" or args.ocr != "rapidocr" or lettering != LetteringOptions()
+        ) and args.engine != "traditional":
+            raise DomainError("OPTIONS_REQUIRED", "Local lettering requires --engine traditional", 422)
         args.traditional = (
-            Traditional(direction=args.direction, ocr=args.ocr, auto_repair=not args.no_auto_repair)
+            Traditional(
+                direction=args.direction,
+                ocr=args.ocr,
+                auto_repair=not args.no_auto_repair,
+                lettering=lettering,
+            )
             if args.engine == "traditional"
             else None
         )
