@@ -76,11 +76,15 @@ $first = $volume.pages[0]
 
 中文嵌字默认不另加字距，横排行距与竖排列距以字号的 120% 为基准。原稿双列间距和手动间距仍可调整。竖排微软雅黑的汉字在原字格内留出少量空白，逗号优先使用本机带弯尾的字形。参考 [fushi-layout 的标点分类](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/text/cjk_spacing.rs)和[竖排行末处理](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/layout/vertical_line.rs)，本地排版分别计算行内和行末的标点占位，优先避免在停顿前后拆出单字。短句自动排版在气泡安全范围内按可见字形整体居中。
 
-中文对白默认按原稿笔画、文字用途和已有语气选字。用 `--font-preset rounded` 统一圆体时，较大的粗笔画对白和喊声优先用 Bold，小字优先用 Medium。`auto` 还能按手写批注、内心独白和恳求语气选用楷体或宋体。另可选 `sans`、`serif`、`handwriting` 或 `pop`。
+中文对白默认按原稿笔画、文字用途和已有语气选字。用 `--font-preset rounded` 统一圆体时，较大的粗笔画对白和喊声优先用 Bold，小字优先用 Medium。另可选 `sans`、`serif`、`handwriting`（霞鹜文楷）、`xiaolai`（小赖字体）或 `pop`。
+
+0.11.0 起，`auto` 参考同页相近字号的气泡对白区分普通字重和强调。泡外有手写特征的批注优先使用[小赖字体](https://github.com/lxgw/kose-font/releases/tag/v3.126)，由 LXGW 基于 Nozomi Seto 的濑户字体改造。缺字时依次尝试文楷、黑体及系统字体。气泡检测缺失时保留原框，不依靠框的位置猜测笔迹。泡外对白按清字底图的局部对比度、字号和可用留白调整反色描边，最多 3 px。
+
+竖排短句遇到两个可用列时，在不拆开受保护词组的前提下优先平衡列长。中文竖排对白在默认和精简模式下会把紧跟中文的半角句点、冒号和分号按中文标点显示，保留数字与网址中的分隔符。人工换行、固定字号和锁定框沿用已有规则。
 
 默认 `--punctuation breaks` 仅在换行或换列时隐藏逗号。选择 `original` 保留标点，选择 `compact` 还会隐藏末尾的逗号和中文句号。数字之间的逗号、问叹号和省略号保留。自动竖排参考 [fushi-layout 的换行测量](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/layout/breaking.rs)和[竖排标点定位](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/layout/vertical_flow.rs)，按可见字形收紧列首开括号、列末闭括号的留白。测量、预览和合成共用断点和显示范围，原译稿中的标点保持不变。
 
-随附 [4 个开源字体家族及其许可](src/ainiee_manga/fonts/NOTICE.md)，无需系统安装。全局 `AINIEE_MANGA_FONT` 或各用途的 `AINIEE_MANGA_FONT_DIALOGUE`、`AINIEE_MANGA_FONT_EMPHASIS`、`AINIEE_MANGA_FONT_HANDWRITING`、`AINIEE_MANGA_FONT_THOUGHT`、`AINIEE_MANGA_FONT_NARRATION`、`AINIEE_MANGA_FONT_EFFECT` 可指定本机字体。缺字时尝试其他字体。手写、语气与标题判断仍需抽查。
+随附 [5 个开源字体家族及其许可](src/ainiee_manga/fonts/NOTICE.md)，无需系统安装。全局 `AINIEE_MANGA_FONT` 或各用途的 `AINIEE_MANGA_FONT_DIALOGUE`、`AINIEE_MANGA_FONT_EMPHASIS`、`AINIEE_MANGA_FONT_HANDWRITING`、`AINIEE_MANGA_FONT_XIAOLAI`、`AINIEE_MANGA_FONT_THOUGHT`、`AINIEE_MANGA_FONT_NARRATION`、`AINIEE_MANGA_FONT_EFFECT` 可指定本机字体。手写、语气与标题判断仍需抽查。
 
 本地 Hayai 自动修复会检查横排列表、分离注音、按分格补检未覆盖的日文批注。小字需多次识别一致。署名和背景过于复杂的图案字可保留原图。清字时保护跨越裁片的画线，并按网点周期寻找可复用的背景。
 

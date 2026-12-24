@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "ainiee-manga"
-version = "0.10.0"
+version = "0.11.0"
 description = "Portable manga projects and local review worker for AiNiee-Next"
 readme = "README.md"
 license = "GPL-3.0-only"

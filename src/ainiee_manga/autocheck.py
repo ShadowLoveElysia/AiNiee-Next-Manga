@@ -6,6 +6,7 @@ from unicodedata import normalize
 from PIL import Image, ImageOps
 
 from . import highres, local_ocr, repair
+from .chinese import dialogue_marks
 from .errors import DomainError
 from .margins import keep, peripheral
 from .models import LayoutStyle
@@ -17,8 +18,10 @@ _PUNCTUATION = str.maketrans("，！？：；（）", ",!?:;()")
 _UPRIGHT = {vertical: regular for regular, vertical in _VERTICAL.items()}
 
 
-def _printed_text(text):
+def _printed_text(text, *, vertical=False):
     text = normalize("NFC", text).translate(_UPRIGHT).translate(_PUNCTUATION)
+    if vertical:
+        text = dialogue_marks(text)
     return text.replace("・・・", "…").replace("···", "…").replace("...", "…")
 
 
@@ -27,8 +30,9 @@ def matches_layout(item, plan, seen):
     if item.locked or not seen:
         return False
     expected = item.target_text
-    readback = _printed_text(seen)
-    if readback == _printed_text(expected):
+    vertical = plan.get("direction") == "vertical"
+    readback = _printed_text(seen, vertical=vertical)
+    if readback == _printed_text(expected, vertical=vertical):
         return True
     parts = []
     end = 0
@@ -40,7 +44,9 @@ def matches_layout(item, plan, seen):
     return (
         bool(parts)
         and not expected[end:].strip()
-        and any(readback == _printed_text(joiner.join(parts)) for joiner in ("", " ", "\n"))
+        and any(
+            readback == _printed_text(joiner.join(parts), vertical=vertical) for joiner in ("", " ", "\n")
+        )
     )
 
 
@@ -161,6 +167,7 @@ class PageChecks:
         lines = plan["lines"]
         if not lines or len(lines) > 32 or not self.attempt(item, "readback"):
             return False
+        vertical = plan.get("direction") == "vertical"
         for line in lines:
             self.checkpoint()
             with image.crop(line["ink"]) as crop:
@@ -170,8 +177,8 @@ class PageChecks:
                     else:
                         parts = local_ocr.recognize(padded, "", self.checkpoint, for_layout=False).items
                         seen = "".join(part.source_text for part in parts)
-            if not seen or _printed_text(seen.strip()) != _printed_text(
-                item.target_text[line["start"] : line.get("display_end", line["end"])]
+            if not seen or _printed_text(seen.strip(), vertical=vertical) != _printed_text(
+                item.target_text[line["start"] : line.get("display_end", line["end"])], vertical=vertical
             ):
                 return False
         return True

@@ -1,11 +1,12 @@
 """Working-resolution ink removal and independent lettering layers, shared by preview and save."""
 
-from dataclasses import dataclass, field
-from PIL import Image, ImageChops, ImageFilter
+from dataclasses import dataclass, field, replace
+from PIL import Image, ImageChops
 from . import highres, repair
 from .autocheck import PageChecks
 from .errors import DomainError
 from .layout import fit, measure_source, plan_areas
+from .lettering_style import dialogue_weights, outline_mask, outline_width
 from .typesetting import SourceTypography
 from .margins import keep, protect
 from .models import LetteringOptions
@@ -19,6 +20,7 @@ class Paper:
     sources: dict[str, SourceTypography] = field(default_factory=dict)
     checks: PageChecks | None = None
     lettering: LetteringOptions = field(default_factory=LetteringOptions)
+    outside: set[str] = field(default_factory=set)
 
 
 def prepare(original, items, checkpoint, *, plate=None, checks=None):
@@ -80,8 +82,13 @@ def prepare(original, items, checkpoint, *, plate=None, checks=None):
     protect(original, clean, items)
     # A small note touching the rim must not split the main dialogue's safe area.
     inside = [it for it in active if it.item_id not in notes]
-    areas = plan_areas(clean, original, inside, checkpoint, instances=instances) if inside else {}
-    return Paper(clean, styles, areas, sources, checks)
+    outside = set(notes)
+    areas = (
+        plan_areas(clean, original, inside, checkpoint, instances=instances, outside=outside)
+        if inside
+        else {}
+    )
+    return Paper(clean, styles, areas, sources, checks, outside=outside)
 
 
 def _line_boxes(alpha, x, y, stroke):
@@ -109,13 +116,12 @@ def _fit_item(paper, item, direction, language, page_size=None):
         page_size=page_size,
         source=paper.sources.get(key),
         lettering_options=paper.lettering,
+        outside=key in paper.outside,
     )
 
 
-def _dialogue_sizes(paper, items, direction, checkpoint, language):
-    from statistics import median
-
-    eligible = [
+def _dialogues(paper, items):
+    return [
         it
         for it in items
         if it.item_id in paper.areas
@@ -123,6 +129,11 @@ def _dialogue_sizes(paper, items, direction, checkpoint, language):
         and not it.locked
         and not (it.layout and (it.layout.bounds or it.layout.font_size))
     ]
+
+
+def _dialogue_sizes(paper, eligible, direction, checkpoint, language):
+    from statistics import median
+
     if len(eligible) < 3:
         return {}
     sizes = {}
@@ -143,12 +154,21 @@ def _dialogue_sizes(paper, items, direction, checkpoint, language):
     return {key: typical for key, size in sizes.items() if typical < size <= 1.3 * typical}
 
 
-def _check_placement(bounds, alpha, record, textured, region, occupied):
+def _check_placement(bounds, alpha, record, textured, region, occupied, *, stroke=0):
     x, y = bounds[:2]
-    mask = alpha.filter(ImageFilter.MaxFilter(3)) if textured else alpha
+    taken = occupied.crop(bounds)
+    minimum = int(textured)
+    stroke = max(minimum, stroke)
+    while True:
+        mask = outline_mask(alpha, stroke)
+        if not ImageChops.darker(taken, mask).getbbox():
+            break
+        if stroke <= minimum:
+            raise DomainError("TEXT_OVERFLOW", "Overlapping translated text")
+        stroke -= 1
     left, top, right, bottom = mask.getbbox()
     record["printed"] = (x + left, y + top, x + right, y + bottom)
-    record["lines"] = list(_line_boxes(alpha, x, y, int(textured)))
+    record["lines"] = list(_line_boxes(alpha, x, y, stroke))
     if region and len(region) > 3:
         import numpy as np
 
@@ -160,13 +180,14 @@ def _check_placement(bounds, alpha, record, textured, region, occupied):
         printed = np.asarray(mask)[top:bottom, left:right]
         if np.any((printed > 0) & (safe == 0)):
             raise DomainError("TEXT_OVERFLOW", "Lettering touches the edge of the balloon", 422)
-    if ImageChops.darker(occupied.crop(bounds), mask).getbbox():
-        raise DomainError("TEXT_OVERFLOW", "Overlapping translated text")
     return mask
 
 
 def lettering_layers(paper, items, direction, checkpoint, *, language=""):
-    limits = _dialogue_sizes(paper, items, direction, checkpoint, language)
+    eligible = _dialogues(paper, items)
+    if paper.lettering.font == "auto":
+        paper = replace(paper, sources=dialogue_weights(eligible, paper.sources))
+    limits = _dialogue_sizes(paper, eligible, direction, checkpoint, language)
     occupied = Image.new("L", paper.clean.size)
     protected = [item.approx_bbox for item in items if item.item_id not in paper.styles]
     for box in protected:
@@ -183,7 +204,10 @@ def lettering_layers(paper, items, direction, checkpoint, *, language=""):
         def place(probe, writing):
             bounds, alpha, record = _fit_item(paper, probe, writing, language, limits.get(key))
             try:
-                mask = _check_placement(bounds, alpha, record, textured, region, occupied)
+                stroke = int(textured)
+                if key in paper.outside and not region and alpha.info.get("auto_dialogue"):
+                    stroke = outline_width(paper.clean, bounds, alpha, color, stroke)
+                mask = _check_placement(bounds, alpha, record, textured, region, occupied, stroke=stroke)
             except DomainError:
                 alpha.close()
                 raise
@@ -208,7 +232,7 @@ def lettering_layers(paper, items, direction, checkpoint, *, language=""):
             if paper.checks:
                 paper.checks.allowed.paste(255, bounds, visible)
             tile = Image.new("RGBA", alpha.size, (color, color, color, 0))
-            if textured:
+            if mask is not alpha:
                 outline = 255 - color
                 tile.paste((outline, outline, outline, 255), (0, 0, *alpha.size))
                 tile.putalpha(mask)

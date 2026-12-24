@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from unicodedata import category
 
-from .chinese import word_penalties
+from .chinese import dialogue_marks, word_penalties
 
 _OPEN = frozenset("（《〈「『【“‘([{︵﹁﹃︽︿︻")
 _CLOSE = frozenset(
@@ -145,12 +145,15 @@ class Paragraph:
         self.measured = measured
         self.chinese = chinese
         self.dialogue = chinese and source_text is not None and not structured(text)
+        self.display = (
+            dialogue_marks(text) if vertical and self.dialogue and punctuation != "original" else text
+        )
         self.words = word_penalties(text, source_text) if self.dialogue else {}
         self.hidden = set()
         if chinese and punctuation != "original":
             last = len(text.rstrip())
             for i, unit in enumerate(self.units, 1):
-                c = text[unit.start : unit.end]
+                c = self.display[unit.start : unit.end]
                 if unit.start == 0:
                     continue
                 prev = text[unit.start - 1]
@@ -176,7 +179,8 @@ class Paragraph:
         self.pauses = {
             i
             for i, unit in enumerate(self.units, 1)
-            if (text[unit.end - 1] in _PAUSE or i in self.hidden) and 0 < self.content[i] < self.content[-1]
+            if (self.display[unit.end - 1] in _PAUSE or i in self.hidden)
+            and 0 < self.content[i] < self.content[-1]
         }
         self.penalties = [None] + [self.penalty(i) for i in range(1, len(self.units) + 1)]
 
@@ -246,6 +250,15 @@ class Paragraph:
         units, text = self.units, self.text
         count = len(units)
         weight = 1.6 if self.dialogue and exact else 1
+        balance_pair = (
+            self.dialogue
+            and self.vertical
+            and exact
+            and len(widths) == 2
+            and 6 <= self.content[-1] <= 8
+            and not self.pauses
+            and not re.search(r"[\r\n]", text)
+        )
         # Each state stores just the best predecessor for a given next start.
         states = {0: (0, None)}
         best = None
@@ -277,6 +290,9 @@ class Paragraph:
                     cost = 0 if hard else self.penalties[end]
                     if cost is None or cost >= 90 or (cost >= 60 and not emergency):
                         continue
+                    # Compare only ordinary word boundaries. Keep stronger linguistic constraints intact.
+                    if balance_pair and row == 0 and end < count and cost < 1:
+                        cost += 0.10 * abs(2 * self.content[end] - self.content[-1])
                     slack = 1 - length / width
                     tail = (end == count or hard) and start and text[units[start - 1].start] not in "\r\n"
                     value = score + 1 + cost + weight * slack**2 + (1.8 if tail and slack > 0.67 else 0)

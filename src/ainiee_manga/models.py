@@ -1,6 +1,6 @@
 """Wire models are the source of truth for the implemented v1 contract."""
 
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 
 from pydantic import model_validator, BaseModel, ConfigDict, Field, StringConstraints
 
@@ -12,6 +12,7 @@ Digest = Annotated[str, StringConstraints(pattern=r"^[a-f0-9]{64}$")]
 Text = Annotated[str, StringConstraints(min_length=1, max_length=16384, pattern=r"\S")]
 Nonempty = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 Presentation = Literal["source", "traditional", "clean_plate_only", "page_final"]
+FontPreset = Literal["auto", "rounded", "sans", "serif", "handwriting", "xiaolai", "pop"]
 
 
 class Model(BaseModel):
@@ -48,6 +49,7 @@ class Capabilities(Model):
     language_stages: bool = True
     unattended: bool = True
     lettering_options: bool = True
+    font_presets: list[FontPreset] = Field(default_factory=lambda: list(get_args(FontPreset)))
     precise_layout: bool = True
     job_recovery: bool = True
     region_editing: bool = True
@@ -134,7 +136,6 @@ def check_region(box, page):
                 raise DomainError("SCRIPT_LOCK_CONFLICT", "The region overlaps protected text", 409)
 
 
-FontPreset = Literal["auto", "rounded", "sans", "serif", "handwriting", "pop"]
 Punctuation = Literal["breaks", "original", "compact"]
 
 

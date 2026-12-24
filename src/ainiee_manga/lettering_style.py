@@ -2,11 +2,14 @@
 
 import os
 import re
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
+from statistics import median
 
 # At small sizes a heavier face tends to close the counters of dense characters.
 _BOLD_BODY_MIN = 24
+_SHOUT = re.compile(r"大喊|怒吼|喊叫|shout|yell", re.IGNORECASE)
 
 
 def handwritten_ink(gray, ink):
@@ -32,23 +35,67 @@ def handwritten_ink(gray, ink):
     return straight < 0.20 * total and near > 0.48 * total
 
 
-def text_style(item, source, options=None):
+def dialogue_weights(items, sources):
+    """Compare like-sized print. Never change the measurements cached with the clean plate."""
+    samples = {}
+    for item in items:
+        src = sources.get(item.item_id)
+        if not src or src.weight is None or src.handwritten or _SHOUT.search(item.tone):
+            continue
+        if item.tone == "标题" or re.search("[!！]{2}", item.target_text):
+            continue
+        samples.setdefault(src.size, []).append(src.weight)
+
+    baselines = {}
+    adjusted = sources.copy()
+    for item in items:
+        key = item.item_id
+        src = sources.get(key)
+        if not src or not src.bold or src.weight is None or re.search("[!！]", item.target_text):
+            continue
+        if src.size not in baselines:
+            nearby = [
+                w
+                for size, weights in samples.items()
+                if 0.75 * src.size <= size <= src.size / 0.75
+                for w in weights
+            ]
+            # No reliable peers on sparse pages. Require a clearly heavy stroke.
+            baselines[src.size] = median(nearby) * 1.12 if len(nearby) >= 3 else 0.10
+        adjusted[key] = replace(src, emphasis=src.weight >= baselines[src.size])
+    return adjusted
+
+
+def _heavy_dialogue(source, text, options):
+    if not source or not source.bold:
+        return False
+    if not options:
+        return True
+    if source.size < _BOLD_BODY_MIN and not re.search("[!！]", text):
+        return False
+    return options.font != "auto" or source.emphasis is not False
+
+
+def text_style(item, source, options=None, *, outside=False):
     tone = item.tone.casefold()
     if tone == "标题":
         return "title"
     if item.block_type == "sfx":
         return "effect"
-    shout = re.search(r"大喊|怒吼|喊叫|shout|yell", tone)
-    emphatic = shout or (
-        source
-        and source.bold
-        and (not options or source.size >= _BOLD_BODY_MIN or re.search("[!！]", item.target_text))
-    )
+    emphatic = _SHOUT.search(tone) or _heavy_dialogue(source, item.target_text, options)
     if options and options.font != "auto" and item.block_type == "dialogue":
         if options.font == "rounded" and emphatic:
             return "emphasis"
         return options.font
     if re.search(r"手写|手寫|手書|handwrit", tone) or (source and source.handwritten):
+        if (
+            outside
+            and options
+            and options.font == "auto"
+            and item.block_type == "dialogue"
+            and not os.environ.get("AINIEE_MANGA_FONT_HANDWRITING")
+        ):
+            return "xiaolai"
         return "handwriting"
     if re.search(r"恳求|懇求|哀求|悲伤|悲傷|抒情|pleading|sorrow", tone):
         return "serif"
@@ -70,6 +117,42 @@ def text_style(item, source, options=None):
     if emphatic:
         return "emphasis"
     return "dialogue"
+
+
+def outline_mask(alpha, stroke):
+    if not stroke:
+        return alpha
+    if stroke == 1:
+        from PIL import ImageFilter
+
+        return alpha.filter(ImageFilter.MaxFilter(3))
+    import cv2
+    import numpy as np
+    from PIL import Image
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * stroke + 1,) * 2)
+    return Image.fromarray(cv2.dilate(np.asarray(alpha), kernel))
+
+
+def outline_width(clean, bounds, alpha, color, minimum):
+    """Measure contrast beneath the lettering, without sampling unrelated panel edges."""
+    import numpy as np
+
+    x, y, r, b = alpha.getbbox()
+    room = min(x, y, alpha.width - r, alpha.height - b)
+    cap = min(3, round(alpha.info["font_size"] / 12), room)
+    if cap <= minimum or (r - x) * (b - y) > 1_000_000:
+        return minimum
+    window = (x - cap, y - cap, r + cap, b + cap)
+    a, t = bounds[:2]
+    with clean.crop((a + x - cap, t + y - cap, a + r + cap, t + b + cap)) as tile:
+        gray = np.asarray(tile.convert("L"))
+    nearby = np.asarray(outline_mask(alpha.crop(window), cap)) > 0
+    values = gray[nearby]
+    contrast = values if color == 0 else 255 - values
+    if np.mean(contrast < 145) >= 0.08 or contrast.std() >= 48:
+        return cap
+    return minimum
 
 
 _WINDOWS_FACES = {
@@ -113,6 +196,7 @@ _BUNDLED = {
     "effect": _BOLD,
     "sans": _SANS,
     "handwriting": "LXGWWenKai-Regular.ttf",
+    "xiaolai": "Xiaolai-Regular.ttf",
     "thought": _SERIF,
     "serif": _SERIF,
     "narration": _SERIF,
@@ -125,7 +209,10 @@ def preferred_fonts(style, bundled=False):
         return _installed(style, override) if style else ()
     folder = Path(__file__).with_name("fonts")
     choices = [Path(override)] if override and Path(override).is_file() else []
-    for name in dict.fromkeys((_BUNDLED.get(style, _ROUNDED), _SANS)):
+    faces = [_BUNDLED.get(style, _ROUNDED)]
+    if style == "xiaolai":
+        faces.append(_BUNDLED["handwriting"])
+    for name in dict.fromkeys((*faces, _SANS)):
         candidate = folder / name
         if candidate.is_file():
             choices.append(candidate)

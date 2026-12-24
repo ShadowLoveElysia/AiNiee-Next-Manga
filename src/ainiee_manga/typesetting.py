@@ -37,6 +37,8 @@ class SourceTypography:
     bold: bool
     column_gap: float
     handwritten: bool = False
+    weight: float | None = None
+    emphasis: bool | None = None
 
 
 @lru_cache(maxsize=1)
@@ -285,6 +287,9 @@ def _metrics(paragraph, path, size, japanese):
             advances.append(advances[-1])
             continue
         if paragraph.vertical:
+            display = paragraph.display[unit.start : unit.end]
+            if display != chunk and len(display) == 1 and chunk != " " and not _missing(path, display):
+                chunk = display
             if paragraph.dialogue and chunk == "," and not _missing(path, "，"):
                 before, after = text[unit.start - 1 : unit.start], text[unit.end : unit.end + 1]
                 if not (before.isdigit() and after.isdigit()):
@@ -400,6 +405,7 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
         raise DomainError("FONT_MISSING", "No visible glyphs", 422)
     alpha.info.update(
         font_size=size,
+        auto_dialogue=paragraph.dialogue,
         direction="vertical" if paragraph.vertical else "horizontal",
         lines=lines,
         font=path.name,
@@ -556,7 +562,8 @@ def lettering(
     style = face_style if paragraph.chinese else ""
     path = _choose(
         text,
-        bold=style == "emphasis" or bool(source and source.bold),
+        bold=style == "emphasis"
+        or bool(source and source.bold and (not style or source.emphasis is not False)),
         style=style,
         bundled=bundled and chinese,
     )

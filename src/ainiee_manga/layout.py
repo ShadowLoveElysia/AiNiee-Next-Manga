@@ -3,6 +3,7 @@
 from .errors import DomainError
 from .lettering_style import handwritten_ink, text_style
 from .linebreak import structured
+from .quality import _area, _intersection
 from .typesetting import SourceTypography, lettering
 from .vision_models import balloons
 from .strips import plan_strips, iter_strips
@@ -65,7 +66,7 @@ def _balloons(original, checkpoint, instances):
 
     if instances is not None:
         for it in instances:
-            if it.role == "bubble":
+            if it.role == "bubble" and it.mask is not None:
                 yield it.bounds, np.asarray(it.mask), (0, original.height)
     elif _model("bubble-seg"):
         strips = plan_strips(original, max_height=2048, overlap=128)
@@ -102,18 +103,36 @@ def _rooms(outer, mask, selected):
                 yield from _rooms((cut, y, r, b), mask[:, cut - x :], second)
 
 
-def plan_areas(clean, original, items, checkpoint, *, instances=None):
+def _covers_text(bounds, shape, box):
+    import numpy as np
+
+    overlap = _intersection(bounds, box)
+    if not overlap:
+        return False
+    x, y = bounds[:2]
+    a, t, r, b = overlap
+    return np.count_nonzero(shape[t - y : b - y, a - x : r - x]) >= 0.10 * _area(box)
+
+
+def plan_areas(clean, original, items, checkpoint, *, instances=None, outside=None):
     areas = {}
     centers = []
+    observed, covered = set(), set()
     for it in items:
         x, y, r, b = it.approx_bbox
         centers.append((it, (x + r) // 2, (y + b) // 2))
     for bounds, shape, (start, end) in _balloons(original, checkpoint, instances):
-        selected = [
-            (it, cx, cy)
-            for it, cx, cy in centers
-            if _contains(bounds, cx, cy) and shape[cy - bounds[1], cx - bounds[0]]
-        ]
+        if not shape.any():
+            continue
+        selected = []
+        for it, cx, cy in centers:
+            if _contains(bounds, cx, cy) and shape[cy - bounds[1], cx - bounds[0]]:
+                selected.append((it, cx, cy))
+                covered.add(it.item_id)
+            elif outside is not None and start <= cy < end and it.item_id not in covered:
+                observed.add(it.item_id)
+                if _covers_text(bounds, shape, it.approx_bbox):
+                    covered.add(it.item_id)
         for outer, mask, (item, cx, cy) in _rooms(bounds, shape, selected):
             checkpoint()
             key = item.item_id
@@ -132,6 +151,9 @@ def plan_areas(clean, original, items, checkpoint, *, instances=None):
                     simplified = cv2.approxPolyDP(curve, max(1, cv2.arcLength(curve, True) * 0.006), True)
                     outline = [(int(a) + x, int(b) + y) for a, b in simplified.reshape(-1, 2)[:160]]
                 areas[key] = (outer, inside[0], outline, inside[1])
+    if outside is not None:
+        # A failed inset or a missing detector is not evidence of an exterior note.
+        outside.update(observed - covered)
     return areas
 
 
@@ -204,12 +226,14 @@ def measure_source(tile, support=None):
     padded = np.pad(ink, 1)
     edges = sum(np.count_nonzero(np.diff(padded, axis=axis)) for axis in (0, 1))
     thickness = 2 * len(xs) / int(edges)
-    bold = thickness >= 0.085 * width + 0.55
+    weight = (thickness - 0.55) / width
+    bold = weight >= 0.085
     return direction, SourceTypography(
         round(width * 1.1),
         bold,
         cg / width if direction == "vertical" else 0,
         handwritten=not bold and handwritten_ink(gray, ink),
+        weight=weight,
     )
 
 
@@ -258,6 +282,7 @@ def fit(
     page_size=None,
     source=None,
     lettering_options=None,
+    outside=False,
 ):
     x, y, r, b = item.approx_bbox
     original = (x, y, r, b)
@@ -268,7 +293,7 @@ def fit(
             x, y, r, b = safe
     style = item.layout
     automatic = not item.locked and not (style and (style.bounds or style.font_size))
-    face_style = text_style(item, source, lettering_options) if automatic else ""
+    face_style = text_style(item, source, lettering_options, outside=outside) if automatic else ""
     auto_dialogue = automatic and item.block_type == "dialogue"
     if not auto_dialogue:
         source = None

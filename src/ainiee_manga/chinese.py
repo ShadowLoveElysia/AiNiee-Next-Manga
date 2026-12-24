@@ -8,6 +8,16 @@ _HAN = re.compile(r"[㐀-鿿]+")
 _CLASSIFIER = re.compile(r"[一二两兩三四五六七八九十几幾每这這那][个個位件只隻次天本张張条條种種杯圈名点點]")
 # U+30FB is also a bullet in Chinese lists.
 KANA = re.compile(r"[ぁ-ゖゝ-ゟァ-ヺヽ-ヿ]")
+_DIALOGUE_MARK = re.compile(
+    r"(?:https?://|www\.)[^\s，。！？、]+|(?<=[㐀-鿿）》〉」』】”’])([;:]|\.(?![.0-9A-Za-z_/\\-]))",
+    re.IGNORECASE,
+)
+_FULL_WIDTH = str.maketrans(".:;", "。：；")
+
+
+def dialogue_marks(text):
+    """Use one display character per source index. Leave Latin and numeric separators alone."""
+    return _DIALOGUE_MARK.sub(lambda m: m[0].translate(_FULL_WIDTH) if m[1] else m[0], text)
 
 
 @lru_cache(maxsize=1)
