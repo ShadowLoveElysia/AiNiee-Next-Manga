@@ -8,7 +8,7 @@ from . import local_ocr
 from .assets import ingest_asset
 from .errors import DomainError
 from .quality import assess
-from .rendering import _png, _register, working
+from .rendering import InkArchive, _png, _register, working
 from . import repair
 
 
@@ -102,7 +102,16 @@ def _repair(
 
 
 def compose_page(
-    original, items, direction, checkpoint, *, plan=None, language="", checks=None, lettering=None
+    original,
+    items,
+    direction,
+    checkpoint,
+    *,
+    plan=None,
+    language="",
+    checks=None,
+    lettering=None,
+    capture=None,
 ):
     if plan is None:
         plan = {}
@@ -111,7 +120,7 @@ def compose_page(
     paper = prepare(original, items, checkpoint, checks=checks)
     if lettering:
         paper.lettering = lettering
-    result, printed = flatten(paper, items, direction, checkpoint, plan, language=language)
+    result, printed = flatten(paper, items, direction, checkpoint, plan, language=language, capture=capture)
     return paper.clean, result, any(style[2] for style in paper.styles.values()), printed
 
 
@@ -219,18 +228,23 @@ def _visual_review(run, page, original, result, printed, checks, local, language
     from .autocheck import BLOCKING
     from .planning import digest, VisionPage
 
-    if local.passed or BLOCKING.intersection(local.issues) or not run.provider:
+    if local.passed or BLOCKING.intersection(local.issues) or not run.visual:
         return local
     data = _png(result)
     fingerprint = digest(
-        ["visual-check", run.job.options.recognition_target, sha256(data).hexdigest(), language]
+        [
+            "visual-check",
+            run.job.options.visual_target or run.job.options.recognition_target,
+            sha256(data).hexdigest(),
+            language,
+        ]
     )
     try:
         observed = VisionPage.model_validate(
             run.call(
                 "proofread",
                 fingerprint,
-                lambda: run.provider.recognize(data, page.size, language).model_dump(),
+                lambda: run.visual.recognize(data, page.size, language).model_dump(),
             )
         )
     except DomainError as exc:
@@ -267,6 +281,7 @@ def render_traditional(run, page, conflicts=()):
         checks = PageChecks(original.size, mode.auto_repair, check)
         for item_id in job.source_checks.get(page.id, {}).get("shortened", []):
             checks.repairs[item_id].append("shorten")
+        archive = InkArchive(run.project)
         clean, result, textured, printed = compose_page(
             original,
             page.script.items,
@@ -276,6 +291,7 @@ def render_traditional(run, page, conflicts=()):
             language=language,
             checks=checks,
             lettering=mode.lettering,
+            capture=archive,
         )
         with clean, result:
             check()
@@ -288,7 +304,7 @@ def render_traditional(run, page, conflicts=()):
             plate = ingest_asset(run.project, BytesIO(_png(clean)))
             asset = ingest_asset(run.project, BytesIO(_png(result)))
             check()
-            _, candidate = _register(run, page, asset, clean_plate=plate.id)
+            _, candidate = _register(run, page, asset, clean_plate=plate.id, ink=archive.items)
             blocked = bool(BLOCKING.intersection(report.issues))
             journal.report(
                 job,

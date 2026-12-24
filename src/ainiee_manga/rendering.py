@@ -11,7 +11,7 @@ from PIL import Image, ImageOps
 
 from .assets import ingest_asset, verified_blob
 from .errors import DomainError
-from .models import AcceptCandidate, AddCandidate, Asset, LocalCandidate, Page, PageScript
+from .models import AcceptCandidate, AddCandidate, Asset, LocalCandidate, Page, PageScript, SavedInk
 from .planning import VisionPage, digest
 from .providers import EDIT_VERSION, VISION_VERSION
 from .quality import QA_VERSION, assess, compose, validate_mask
@@ -148,21 +148,44 @@ def _render(run: Pipeline, page: Page, original, mask, index, feedback, info) ->
         return ingest_asset(project, BytesIO(_png(result)))
 
 
-def _register(run: Pipeline, page: Page, asset: Asset, *, clean_plate: str | None = None):
+class InkArchive:
+    """Keep the precise rendered tiles so export never needs to rerun OCR or layout."""
+
+    def __init__(self, project):
+        self.project = project
+        self.items = []
+
+    def __call__(self, key, record, tile):
+        asset = ingest_asset(self.project, BytesIO(_png(tile)))
+        self.items.append(
+            SavedInk(
+                item_id=key,
+                asset_id=asset.id,
+                bounds=record["bounds"],
+                size=record["size"],
+                direction=record["direction"],
+                font=record["font"],
+                color=record["color"],
+                breaks=sorted({line["start"] for line in record["lines"] if line["start"] > 0}),
+            )
+        )
+
+
+def _register(run: Pipeline, page: Page, asset: Asset, *, clean_plate: str | None = None, ink=()):
     # A late render remains inspectable, but its original script binding prevents adoption.
     current = run.project.page(page.id)
     edit_id = "candidate_" + digest(
         [run.job.id, page.id, page.script_hash, page.script_revision, asset.id, current.revision]
     )
-    return _attach(run.project, page, asset, edit_id, clean_plate, expected=current.revision)
+    return _attach(run.project, page, asset, edit_id, clean_plate, expected=current.revision, ink=ink)
 
 
-def _attach(project, page, asset, edit_id, clean_plate=None, *, expected=None):
+def _attach(project, page, asset, edit_id, clean_plate=None, *, expected=None, ink=()):
     if expected is None:
         expected = page.revision
     candidate_type = LocalCandidate if clean_plate else AddCandidate
     request = candidate_type(
-        **({"clean_plate": clean_plate} if clean_plate else {}),
+        **({"clean_plate": clean_plate, "ink": ink} if clean_plate else {}),
         client_edit_id=edit_id,
         expected_revision=expected,
         asset_id=asset.id,
@@ -223,11 +246,18 @@ def _review(run: Pipeline, page: Page, original, asset: Asset, mask):
         if any(issue != "ocr_unavailable" for issue in preliminary.issues):
             return preliminary
         language = run.metadata.target_language
-        key = digest([VISION_VERSION, run.job.options.vision_model, asset.working_hash, language])
+        key = digest(
+            [
+                run.job.options.visual_target or run.job.options.recognition_target or VISION_VERSION,
+                run.job.options.vision_model,
+                asset.working_hash,
+                language,
+            ]
+        )
 
         def observe():
             data = verified_blob(run.project.root, asset.working_hash).read_bytes()
-            return run.provider.recognize(data, page.size, language).model_dump()
+            return run.visual.recognize(data, page.size, language).model_dump()
 
         observed = VisionPage.model_validate(run.call("proofread", key, observe))
         return assess(original, image, page.script, observed, mask)

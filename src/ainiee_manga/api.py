@@ -179,7 +179,10 @@ def create_app(data_dir: Path, token: str, *, execution: WebExecution | None = N
 
     @app.get("/v1/projects/{project_id}/bootstrap", response_model=Bootstrap)
     def bootstrap(project_id: str):
+        from .language import language_status
+
         snapshot = store.bootstrap(project_id)
+        snapshot.language = language_status(store.project(project_id), snapshot)
         from .margins import marked
 
         snapshot.stale_pages = sorted(stale_pages(snapshot.pages))

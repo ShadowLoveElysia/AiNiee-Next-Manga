@@ -222,6 +222,7 @@ class ProjectStore(EventStore):
                 expected_revision=page.revision,
                 asset_id=request.asset_id,
                 clean_plate=request.clean_plate,
+                ink=request.ink,
                 script_hash=updated.script_hash,
                 script_revision=updated.script_revision,
             )

@@ -108,6 +108,7 @@ def _add_candidate(page: Page, request: AddCandidate, asset: Asset | None) -> Pa
     if page.script is None:
         raise DomainError("SCRIPT_NOT_FOUND", "Unknown script revision")
     plate = request.clean_plate if isinstance(request, LocalCandidate) else None
+    ink = request.ink if isinstance(request, LocalCandidate) else []
     for item in page.candidates:
         if (item.asset_id, item.script_revision, item.script_hash, item.clean_plate) == (
             asset.id,
@@ -115,8 +116,18 @@ def _add_candidate(page: Page, request: AddCandidate, asset: Asset | None) -> Pa
             request.script_hash,
             plate,
         ):
+            if ink and not item.ink:
+                return page.model_copy(
+                    update={
+                        "candidates": [
+                            c.model_copy(update={"ink": ink}) if c.id == item.id else c
+                            for c in page.candidates
+                        ]
+                    }
+                )
             return page
     candidate = Candidate(
+        ink=ink,
         id=identifier("candidate"),
         clean_plate=plate,
         asset_id=asset.id,

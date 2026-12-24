@@ -44,6 +44,8 @@ class Capabilities(Model):
     can_edit_languages: bool = True
     can_edit_layout: bool = True
     layered_preview: bool = True
+    saved_layers: bool = True
+    language_stages: bool = True
     unattended: bool = True
     lettering_options: bool = True
     precise_layout: bool = True
@@ -100,6 +102,7 @@ class Project(CreateProject):
 
 
 class Observation(Model):
+    addressee: str = Field(default="", max_length=200, exclude_if=lambda v: not v)
     is_mark: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     reading_order: int = Field(strict=True, ge=1)
     approx_bbox: tuple[Revision, Revision, Revision, Revision]
@@ -173,7 +176,22 @@ class PageScript(Model):
     items: list[ScriptItem] = Field(min_length=1, max_length=1000)
 
 
-class Candidate(Model):
+class SavedInk(Model):
+    item_id: Id
+    asset_id: Id
+    bounds: tuple[Revision, Revision, Revision, Revision]
+    size: int = Field(gt=0, le=1024)
+    direction: Literal["horizontal", "vertical"]
+    font: str = Field(max_length=512)
+    color: int = Field(ge=0, le=255)
+    breaks: list[Revision] = Field(max_length=16384)
+
+
+class LayerManifest(Model):
+    ink: list[SavedInk] = Field(default_factory=list, max_length=1000, exclude_if=lambda x: not x)
+
+
+class Candidate(LayerManifest):
     clean_plate: Id | None = Field(default=None, exclude_if=lambda x: x is None)
     id: Id
     asset_id: Id
@@ -257,6 +275,7 @@ class JobSummary(Model):
 
 
 class Bootstrap(Model):
+    language: dict | None = Field(default=None, exclude_if=lambda v: v is None)
     margin_ids: dict[Id, list[Id]] = Field(default_factory=dict, exclude_if=lambda v: not v)
     project: Project
     pages: list[Page]
@@ -307,7 +326,7 @@ class AddCandidate(RevisionRequest):
     script_hash: Digest
 
 
-class LocalCandidate(AddCandidate):
+class LocalCandidate(AddCandidate, LayerManifest):
     clean_plate: Id
 
 

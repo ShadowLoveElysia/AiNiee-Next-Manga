@@ -8,10 +8,11 @@ from .assets import verified_blob
 from .autocheck import OCR_ERRORS, VolumeMemory, discard_duplicate_marks, verify_source
 from .errors import DomainError
 from .host import HostTranslator
+from .language_session import LanguageSession, commit
+from .language import saved_transcript, REUSE_ONLY
 from .jobs import Job, Journal
 from .models import FailureInfo, Page, PageScript, Line, SetScript
 from .planning import (
-    HostScript,
     Transcript,
     bind_observations,
     checked_translation,
@@ -26,6 +27,8 @@ from .store import ProjectStore
 
 _REVIEW_ERRORS = {
     "SCRIPT_LOCK_CONFLICT",
+    "TRANSCRIPT_NOT_FOUND",
+    "TRANSCRIPT_INVALID",
     "SCRIPT_DUPLICATE_ITEM",
     "SCRIPT_INVALID_BBOX",
     "OBSERVATION_DUPLICATE",
@@ -58,6 +61,7 @@ class Pipeline:
         timeout: float,
         *,
         service: VisionService | None = None,
+        visual_service: VisionService | None = None,
     ):
         self.project = project
         self.journal = Journal(project)
@@ -67,7 +71,11 @@ class Pipeline:
         self.provider = None
         mode = job.options.traditional
         if not mode:
-            self.provider = CloudProvider(job.options.vision_model, timeout=timeout)
+            if job.options.recognition_target and (
+                not service or digest([service.url, service.model]) != job.options.recognition_target
+            ):
+                raise DomainError("PROVIDER_ENDPOINT_INVALID", "Recognition target mismatch", 422)
+            self.provider = CloudProvider(job.options.vision_model, timeout=timeout, service=service)
         elif mode.sends_images:
             if job.options.local_only:
                 raise DomainError("CLOUD_DISABLED", "Cannot upload local-only pages", 403)
@@ -79,6 +87,15 @@ class Pipeline:
         self.timeout = timeout
         self.host = None
         self.rules = None
+        self.lang = LanguageSession(self)
+        self.visual = self.provider
+        if job.options.visual_target:
+            if (
+                not visual_service
+                or digest([visual_service.url, visual_service.model]) != job.options.visual_target
+            ):
+                raise DomainError("PROVIDER_ENDPOINT_INVALID", "Visual review preset changed", 422)
+            self.visual = CloudProvider(visual_service.model, timeout=timeout, service=visual_service)
 
     def _prepare_host(self):
         if self.job.options.local_model and self.host is not None:
@@ -91,7 +108,10 @@ class Pipeline:
                     "HOST_REQUIRED", "Specify a trusted AiNiee-Next root to translate unscripted pages", 422
                 )
             self.host = HostTranslator(
-                self.host_root, volume_index=self.job.options.volume_index, timeout=self.timeout
+                self.host_root,
+                volume_index=self.job.options.volume_index,
+                timeout=self.timeout,
+                **({"language": self.job.options.language} if self.job.options.language else {}),
             )
             self.rules = self.host.describe(self.metadata)
             if self.job.text_rules and self.job.text_rules != self.rules:
@@ -107,7 +127,12 @@ class Pipeline:
         if self.job.options.local_only:
             raise DomainError("CLOUD_DISABLED", "Local-only job", 403)
         if not self.job.options.traditional:
-            require_credentials(vision=stage in {"recognize", "proofread"}, edit=stage == "render")
+            opts = self.job.options
+            require_credentials(
+                vision=(stage == "recognize" and not opts.recognition_target)
+                or (stage == "proofread" and not (opts.visual_target or opts.recognition_target)),
+                edit=stage == "render",
+            )
         for retry in range(self.job.options.retries + 1):
             seq = self.journal.begin(self.job, stage, fingerprint)
             try:
@@ -134,6 +159,16 @@ class Pipeline:
         raise DomainError("RETRIES_EXHAUSTED", "No attempts left")
 
     def _recognize(self, page: Page) -> tuple[str, Transcript]:
+        plan = self.job.options.language
+        if not self.job.reviewed and not self.job.options.replan and not (plan and plan.refresh_ocr):
+            saved = saved_transcript(self.project, page)
+            if saved is not None:
+                key = digest(["reuse", saved.model_dump()])
+                if self.job.page_id:
+                    self.journal.save_local_ocr(self.job, key, saved.model_dump())
+                return key, saved
+            if self.lang.stage in REUSE_ONLY:
+                raise DomainError("TRANSCRIPT_NOT_FOUND", "OCR required", 422)
         if self.job.options.traditional and self.job.options.traditional.ocr != "vision":
             return self._local_transcript(page)
         model = self.job.options.vision_model
@@ -145,7 +180,9 @@ class Pipeline:
                 page.source.content_hash,
                 page.source.working_hash,
                 self.metadata.source_language,
-                self.job.id if self.job.options.replan else None,
+                self.job.id
+                if self.job.options.replan or (self.lang.plan and self.lang.plan.refresh_ocr)
+                else None,
             ]
         )
 
@@ -168,7 +205,9 @@ class Pipeline:
                 "crop-v1",
                 self.job.options.recognition_target,
                 sha256(raw).hexdigest(),
-                self.job.id if self.job.options.replan else None,
+                self.job.id
+                if self.job.options.replan or (self.lang.plan and self.lang.plan.refresh_ocr)
+                else None,
             ]
         )
         data = self.call("ocr_crop", fingerprint, lambda: {"text": self.provider.transcribe_crop(raw)})
@@ -246,16 +285,31 @@ class Pipeline:
         return key, transcript
 
     def _single_text(self, page, transcript):
+        previous = self.project.previous(page.id)
+        self.lang.context(page, transcript)
         key = digest(
-            ["single-text", self.job.id, page.id, page.revision, transcript.model_dump(), self.rules]
+            [
+                "single-text",
+                self.job.id,
+                page.id,
+                page.revision,
+                transcript.model_dump(),
+                self.rules,
+                context_digest(previous),
+                self.lang.refs,
+            ]
         )
         result = self.call(
             "translate",
             key,
-            lambda: self.host.translate(self.metadata, transcript, [], self.rules).model_dump(),
+            lambda: self.host.translate(self.metadata, transcript, previous, self.rules).model_dump(),
         )
-        returned = checked_translation(page, transcript, PageScript.model_validate(result), self.rules, [])
+        returned = checked_translation(
+            page, transcript, PageScript.model_validate(result), self.rules, previous
+        )
         self.journal.checkpoint(self.job)
+        if self.lang.plan:
+            self.lang.audit(returned)
         return key, returned.items[0].target_text
 
     def _region(self, page):
@@ -275,7 +329,7 @@ class Pipeline:
         self._single_text(page, transcript)
         if self.project.page(page.id).revision != page.revision:
             raise DomainError("EDIT_CONFLICT", "Region changed during translation")
-        return {"state": "region", "item_id": opts.region_id}
+        return {"state": "region", "item_id": opts.region_id, **self.lang.audit_result}
 
     def _mark(self, page):
         opts = self.job.options
@@ -305,14 +359,33 @@ class Pipeline:
             "script",
             page.id,
         )
-        return {"state": "scripted", "item_id": item.item_id}
+        return {"state": "scripted", "item_id": item.item_id, **self.lang.audit_result}
 
-    def _translate(self, page: Page, transcript: Transcript, previous: list[PageScript]) -> Page:
+    def _translate(self, page, transcript, previous, *, paired=None, propose=False):
         for line in transcript.items:
             if marked(line, (page.size.width, page.size.height)):
                 line.is_mark = True
         complete = transcript
         transcript, kept = separate(page, transcript)
+        plan = self.job.options.language
+        prior = {it.item_id: it for it in page.script.items} if page.script else {}
+        selected = set(plan.affected) if plan else set()
+        if self.lang.stage == "fix":
+            self.lang.context(page, complete)
+            conflicts = self.lang.audit(page.script)["conflicts"]
+            errors = {it["item_id"] for it in conflicts if not it["locked"]}
+            selected = errors & selected if selected else errors
+            if not selected:
+                return page
+        if selected and not selected.issubset(prior):
+            raise DomainError("EDIT_CONFLICT", "Unknown selected item")
+        for line in transcript.items:
+            old = prior.get(line.item_id)
+            if old and (old.locked or (selected and line.item_id not in selected)):
+                kept[line.item_id] = old
+        transcript = transcript.model_copy(
+            update={"items": [i for i in transcript.items if i.item_id not in kept]}
+        )
         history = [
             p.model_copy(
                 update={
@@ -322,77 +395,118 @@ class Pipeline:
             )
             for p in previous
         ]
-        if transcript.items:
+        if transcript.items and not paired:
             self._prepare_host()
-        key = digest(
-            [
-                "host-v1",
-                transcript.model_dump(),
-                self.rules,
-                context_digest(previous),
-                self.metadata.target_language,
-                self.job.options.volume_index,
+        self.lang.context(page, transcript)
+        if self.job.options.local_model and transcript.items and plan:
+            self.host.glossary = self.lang.advise("guide", [i.model_dump() for i in transcript.items])[
+                "terms"
             ]
-        )
+            self.host.references = self.lang.refs
+        pending_memory = None
+        if paired:
+            script = paired
+            rules = paired.rules_digest
+        elif transcript.items:
+            rules = self.rules
+            key = digest(
+                [
+                    "host-v2",
+                    transcript.model_dump(),
+                    rules,
+                    context_digest(previous),
+                    self.metadata.target_language,
+                    self.job.options.volume_index,
+                    self.lang.refs,
+                    self.job.story,
+                ]
+            )
 
-        def translate():
-            return self.host.translate(self.metadata, transcript, history, self.rules).model_dump()
+            def send():
+                response = self.host.translate(self.metadata, transcript, history, rules)
+                return {
+                    "script": response.model_dump(),
+                    "memory": getattr(self.host, "memory", {}),
+                    "metrics": getattr(self.host, "metrics", {}),
+                }
 
-        if transcript.items:
-            result = translate() if self.job.options.local_model else self.call("translate", key, translate)
-            script = PageScript.model_validate(result)
-            if kept:
-                by_id = {i.item_id: i for i in script.items}
-                if set(by_id) != {it.item_id for it in transcript.items} or len(by_id) != len(script.items):
-                    raise DomainError("HOST_ITEMS_INVALID", "Unexpected translation items")
-                by_id.update(kept)
-                script = script.model_copy(update={"items": [by_id[i.item_id] for i in complete.items]})
+            data = send() if self.job.options.local_model else self.call("translate", key, send)
+            script = PageScript.model_validate(data["script"])
+            if plan and plan.consistency and data.get("memory") and data["memory"] != self.job.story:
+                pending_memory = data["memory"]
         else:
+            rules = page.script.rules_digest if page.script else "0" * 64
             script = PageScript(
                 page_id=page.id,
                 source_sha256=page.source.content_hash,
-                rules_digest="0" * 64,
+                rules_digest=rules,
                 items=list(kept.values()),
             )
-        script = checked_translation(
-            page, complete, script, self.rules if transcript.items else "0" * 64, previous
-        )
-        if self.job.options.traditional and self.job.options.traditional.direction != "auto":
-            from .models import LayoutStyle
-
-            for line in script.items:
-                if not line.locked and not line.layout and not line.is_mark:
-                    line.layout = LayoutStyle(direction=self.job.options.traditional.direction)
+        by_id = {it.item_id: it for it in script.items}
         if (
-            self.job.options.traditional
-            and self.job.options.traditional.shorten
+            not paired
+            and transcript.items
+            and (set(by_id) != {i.item_id for i in transcript.items} or len(by_id) != len(script.items))
+        ):
+            raise DomainError("HOST_ITEMS_INVALID", "Unexpected translation items")
+        by_id.update(kept)
+        script = script.model_copy(update={"items": [by_id[i.item_id] for i in complete.items]})
+        script = checked_translation(page, complete, script, rules, previous)
+        mode = self.job.options.traditional
+        for line in script.items:
+            old = prior.get(line.item_id)
+            if old and old.layout:
+                line.layout = old.layout
+            if mode and mode.direction != "auto" and not line.locked and not line.layout and not line.is_mark:
+                from .models import LayoutStyle
+
+                line.layout = LayoutStyle(direction=mode.direction)
+        if plan and plan.auto_review and not propose:
+            script = self.lang.review(page, script)
+        if (
+            mode
+            and mode.shorten
+            and self.host
             and not page.script
             and transcript.items
             and not self.job.reviewed
+            and not propose
         ):
             from .autocheck import shorten_dialogue
 
-            script = shorten_dialogue(self, page, script, transcript, history)
-        request = HostScript(
-            client_edit_id="script_" + digest([self.job.id, key, page.revision, script.model_dump()]),
-            expected_revision=page.revision,
-            script=script,
-        )
+            compact = shorten_dialogue(self, page, script, transcript, history)
+            if compact != script:
+                changed = {i["item_id"] for i in self.lang.audit(compact)["conflicts"]}
+                script = compact.model_copy(
+                    update={
+                        "items": [
+                            a if a.item_id in changed else b
+                            for a, b in zip(script.items, compact.items, strict=True)
+                        ]
+                    }
+                )
+        if propose:
+            return script
+        if plan:
+            self.lang.audit(script)
         self.journal.checkpoint(self.job)
-        receipt = self.project.edit(page.project_id, request, "script", page.id)
-        updated = self.project.page(page.id)
-        if receipt.page_revision != updated.revision:
-            raise DomainError("EDIT_CONFLICT", "Page changed during translation")
-        return updated
+        saved = commit(self.project, page, script, self.job.id)
+        if pending_memory:
+            self.job.story = pending_memory
+            self.job.generated_memory = True
+        return saved
 
     def _page(self, page: Page, result: dict):
         opts = self.job.options
+        stage = self.lang.stage
         if opts.region_id:
             return self._region(page)
         if opts.mark_id:
             return self._mark(page)
         if page.text_presence == "none_confirmed":
             return {"state": "no_text"}
+        if stage == "extract":
+            return self.lang.extract(page)
         if opts.until == "recognize":
             key, transcript = self._recognize(page)
             return {
@@ -401,16 +515,37 @@ class Pipeline:
                 "items": len(transcript.items),
             }
         previous = self.project.previous(page.id)
-        if context_stale(page, previous) and not opts.replan:
+        if stage in {"review", "audit", "compare"}:
+            return self.lang.inspect(page, previous)
+        if stage == "render" and (not page.script or page.language_stale):
+            raise DomainError("SCRIPT_NOT_FOUND", "Missing current script", 422)
+        if (
+            context_stale(page, previous)
+            and not opts.replan
+            and stage not in {"translate", "fix", "bilingual"}
+        ):
             raise DomainError("CONTEXT_STALE", "Use --replan to review changed context")
-        if page.active_page_final and not opts.redraw and not opts.replan:
+        if page.active_page_final and not opts.redraw and not opts.replan and stage == "run":
             if opts.traditional:
                 self.memory.observe(page)
+            self.lang.observe(page)
             return {"state": "accepted", "candidate_id": page.active_page_final}
-        if not page.script or page.language_stale or opts.replan:
+        paired = None
+        if stage == "bilingual":
+            from .bilingual import recognize
+
+            self.lang.context(page)
+            key, transcript, paired, uncertain = recognize(self, page)
+            result["uncertain"] = uncertain
+        elif stage == "fix" and (not page.script or page.language_stale):
+            raise DomainError("SCRIPT_NOT_FOUND", "No script to repair", 422)
+        elif stage in {"translate", "fix"} or not page.script or page.language_stale or opts.replan:
             if not opts.traditional:
                 self._prepare_host()
             key, transcript = self._recognize(page)
+        else:
+            transcript = None
+        if transcript is not None:
             self.journal.checkpoint(self.job)
             result.update(transcript=key, items=len(transcript.items))
             evidence = self.job.source_checks.get(page.id, {})
@@ -420,17 +555,23 @@ class Pipeline:
                 if evidence.get("blank") and not page.script:
                     return {"state": "auto_blank", "page_revision": page.revision}
                 return {"state": "needs_review", "issues": ["confirm_no_text"]}
-            page = self._translate(page, transcript, previous)
+            page = self._translate(page, transcript, previous, paired=paired)
             self.job.page_revisions[page.id] = page.revision
             self.journal.save(self.job)
+        elif opts.language and opts.traditional:
+            self.lang.audit(page.script)
         if opts.until == "translate":
-            return {"state": "scripted", "script_hash": page.script_hash}
-        if opts.traditional:
+            outcome = {"state": "scripted", "script_hash": page.script_hash}
+        elif opts.traditional:
             from .traditional import render_traditional
 
-            conflicts = self.memory.observe(page) if opts.traditional.workflow != "manual" else ()
-            return render_traditional(self, page, conflicts)
-        return render_page(self, page)
+            outcome = render_traditional(self, page, self.memory.observe(page))
+        else:
+            outcome = render_page(self, page)
+        if result.get("uncertain"):
+            outcome.update(state="needs_review", qa_passed=False)
+            outcome.setdefault("issues", []).append("uncertain_ocr")
+        return self.lang.report(page, outcome)
 
     def execute(self) -> dict:
         from .vision_models import reset_devices, device_snapshot
@@ -441,6 +582,7 @@ class Pipeline:
             for key in job.pages:
                 self.journal.checkpoint(job)
                 if key in job.results:
+                    self.lang.observe(self.project.page(key))
                     if job.options.traditional and job.options.traditional.workflow != "manual":
                         self.memory.observe(self.project.page(key))
                     continue
@@ -450,6 +592,7 @@ class Pipeline:
                 job.stage = "page"
                 self.journal.save(job)
                 result = {}
+                self.lang.audit_result = {}
                 try:
                     if job.page_revisions[key] != page.revision:
                         raise DomainError("EDIT_CONFLICT", "Page edited during the interruption")

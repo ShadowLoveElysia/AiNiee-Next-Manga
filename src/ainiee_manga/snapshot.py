@@ -35,6 +35,7 @@ def _check(project: ProjectStore, source_root: Path | None = None) -> Bootstrap:
         if any(
             candidate.asset_id not in assets
             or (candidate.clean_plate and candidate.clean_plate not in assets)
+            or any(layer.asset_id not in assets for layer in candidate.ink)
             for candidate in page.candidates
         ):
             raise DomainError("ASSET_MISSING", "A candidate references a missing asset", 422)

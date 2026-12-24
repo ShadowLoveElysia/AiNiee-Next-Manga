@@ -30,6 +30,7 @@ class _Result(Model):
     rules_digest: Digest
     targets: dict[Id, Text] = Field(default_factory=dict, max_length=1000)
     cursor: Revision = 0
+    extra: dict = Field(default_factory=dict)
 
 
 def _environment() -> dict[str, str]:
@@ -66,7 +67,14 @@ def host_python(root: Path) -> Path:
 
 
 class HostTranslator:
-    def __init__(self, root: Path, *, volume_index: int = 1, timeout: float = 180):
+    def __init__(
+        self, root: Path, *, volume_index: int = 1, timeout: float = 180, language=None, role="text"
+    ):
+        self.language = language
+        self.role = role
+        self.memory = {}
+        self.metrics = {}
+        self.references = []
         self.root = root.resolve()
         self.python = host_python(self.root)
         module = self.root / "ModuleFolders/Service/TaskExecutor/TranslatorTask.py"
@@ -83,6 +91,7 @@ class HostTranslator:
         payload = encode(
             {
                 "version": 1,
+                **({"language": self.language.model_dump(), "role": self.role} if self.language else {}),
                 "operation": operation,
                 "volume_index": self.volume_index,
                 "source_language": project.source_language,
@@ -104,7 +113,9 @@ class HostTranslator:
                 check=False,
             )
         except subprocess.TimeoutExpired:
-            code = "OUTCOME_UNKNOWN" if operation == "translate" else "HOST_UNAVAILABLE"
+            code = (
+                "OUTCOME_UNKNOWN" if operation in {"translate", "review", "extract"} else "HOST_UNAVAILABLE"
+            )
             raise DomainError(
                 code, "Host timed out while awaiting a response", 504, {"reason": "timeout"}
             ) from None
@@ -118,7 +129,7 @@ class HostTranslator:
             raise DomainError("HOST_RULES_CHANGED", "Translation settings changed during the run")
         if result.returncode == 4:
             raise DomainError("HOST_CHECK_FAILED", "The host rejected the translated text", 422)
-        if result.returncode == 5 and operation == "translate":
+        if result.returncode == 5 and operation in {"translate", "review", "extract"}:
             try:
                 info = FailureInfo.model_validate_json(result.stdout)
             except ValidationError:
@@ -133,16 +144,29 @@ class HostTranslator:
                 }.get(info.reason, code)
             raise DomainError(code, "Text translation interrupted", 409, info.model_dump(exclude_none=True))
         if result.returncode != 0:
-            code = "OUTCOME_UNKNOWN" if operation == "translate" else "HOST_UNAVAILABLE"
+            code = (
+                "OUTCOME_UNKNOWN" if operation in {"translate", "review", "extract"} else "HOST_UNAVAILABLE"
+            )
             raise DomainError(code, "The host did not confirm the operation", 503)
         try:
             return _Result.model_validate_json(result.stdout)
         except ValidationError:
-            code = "OUTCOME_UNKNOWN" if operation == "translate" else "HOST_PROTOCOL"
+            code = "OUTCOME_UNKNOWN" if operation in {"translate", "review", "extract"} else "HOST_PROTOCOL"
             raise DomainError(code, "Invalid host response", 502, {"reason": "protocol"}) from None
 
     def describe(self, project: Project) -> str:
         return self._invoke(project, "describe").rules_digest
+
+    def advise(self, project, operation, items=(), rules_digest=None, **extra):
+        return self._invoke(
+            project,
+            operation,
+            items=items,
+            rules_digest=rules_digest,
+            references=self.references,
+            memory=self.memory,
+            **extra,
+        ).extra
 
     def translate(
         self, project: Project, transcript: Transcript, previous: list[PageScript], rules_digest: str
@@ -172,11 +196,18 @@ class HostTranslator:
                 rules_digest=rules_digest,
                 cursor=self._cursor,
                 items=[
-                    item.model_dump(include={"item_id", "source_text", "speaker", "tone"}) for item in lines
+                    item.model_dump(
+                        include={"item_id", "source_text", "speaker", "tone", "addressee", "block_type"}
+                    )
+                    for item in lines
                 ],
                 previous=history,
+                references=self.references,
+                memory=self.memory,
             )
             self._cursor = result.cursor
+            self.memory = result.extra.get("memory", self.memory)
+            self.metrics = {k: result.extra.get(k, 0) for k in ("input_tokens", "output_tokens")}
         if result.rules_digest != rules_digest or result.targets.keys() != ids:
             raise DomainError("OUTCOME_UNKNOWN", "Inconsistent rules digest or item IDs", 502)
         return PageScript(

@@ -30,7 +30,7 @@ _TRANSCRIBE = """只做漫画原文识别和定位，不翻译，不补写。图
 按真实阅读顺序逐条抄录原文，分开不同气泡，保留标点及语气，不重复抄录注音。可识别对白、旁白、拟声词和其他文字。
 仅返回一个 JSON 对象。has_text 为布尔值，items 为数组。每条包含从 1 开始的独立整数 reading_order、
 原文 source_text、像素框 approx_bbox=[x1,y1,x2,y2] 和 block_type（dialogue、narration、sfx 或 other）。
-坐标使用给定原图尺寸，左上为原点，右下边界不含，不能使用相对坐标或百分比。可选 speaker 和 tone 只在明确时填写。
+坐标使用给定原图尺寸，左上为原点，右下边界不含，不能使用相对坐标或百分比。可选 speaker、addressee（对话对象）和 tone 只在明确时填写。
 整页可确认无字才返回 has_text=false 和空数组。疑似有字但不能完整辨认时返回 has_text=true 和空数组，禁止猜测。
 可选 page_summary 为简短剧情摘要。不要返回译文、条目 ID、解释或 Markdown。"""
 
@@ -269,6 +269,23 @@ class CloudProvider:
                 "response_format": {"type": "json_object"},
             },
         )
+
+    def paired(self, image, size, source_language, target_language, guidance):
+        from .bilingual import parse_pairs, PAIR_PROMPT
+
+        request = self._vision_request(image, size, source_language)
+        body = json.loads(request.content)
+        body["messages"][0]["content"] = PAIR_PROMPT
+        body["messages"][1]["content"][0]["text"] = encode(
+            dict(
+                size=size.model_dump(),
+                source_language=source_language,
+                target_language=target_language,
+                references=guidance,
+            )
+        )
+        result = _post(httpx.Request("POST", request.url, json=body), self.timeout, self.service)
+        return parse_pairs(_content(result), size)
 
     def recognize(self, image: bytes, size: Size, source_language: str) -> VisionPage:
         request = self._vision_request(image, size, source_language)

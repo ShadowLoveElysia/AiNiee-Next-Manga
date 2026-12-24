@@ -89,6 +89,9 @@ def _selection(project, args):
         raise DomainError("EDIT_CONFLICT", "Review the latest project and job state before submitting")
     if snapshot.project.read_only and (args.allow_cloud or getattr(args, "local_only", False)):
         raise DomainError("PROJECT_READ_ONLY", "This project is read-only", 403)
+    from .language import DRAFT_ONLY, REUSE_ONLY
+
+    plan = getattr(args, "language", None)
     selected = [page for page in snapshot.pages if not args.page_id or args.page_id == page.id]
     if not selected:
         raise DomainError("PAGE_NOT_FOUND", "No matching page in this project", 404)
@@ -100,6 +103,10 @@ def _selection(project, args):
         and (args.replan or not page.script or page.language_stale or args.until == "recognize")
         and (args.replan or args.until == "recognize" or not page.active_page_final)
     ]
+    if plan and plan.stage in DRAFT_ONLY:
+        planning = []
+    elif plan and plan.stage in {"translate", "bilingual", "extract"}:
+        planning = [p for p in selected if p.text_presence != "none_confirmed"]
     rendering = [
         page
         for page in selected
@@ -107,9 +114,21 @@ def _selection(project, args):
         and args.until == "review"
         and (args.redraw or args.replan or not page.active_page_final)
     ]
+    needs_ocr = len(planning)
+    if (
+        plan
+        and not args.replan
+        and not plan.refresh_ocr
+        and plan.stage not in REUSE_ONLY
+        and plan.stage != "bilingual"
+    ):
+        from .language import language_status
+
+        saved = set(language_status(project, snapshot)["recognized"])
+        needs_ocr = sum(not p.script and p.id not in saved for p in planning)
     preview = {
         "selected": len(selected),
-        "recognition_pages": len(planning),
+        "recognition_pages": 0 if plan and plan.stage in REUSE_ONLY else needs_ocr,
         "translation_pages": len(planning) if args.until != "recognize" else 0,
         "render_pages": len(rendering),
         "stale_context": [p.id for p in selected if p.id in stale],
@@ -118,7 +137,31 @@ def _selection(project, args):
 
 
 def start_run(project, journal, args):
+    from .language import LanguagePlan, REUSE_ONLY
+
+    if isinstance(getattr(args, "language", None), dict):
+        args.language = LanguagePlan.model_validate(args.language)
+    plan = getattr(args, "language", None)
+    if plan:
+        if plan.stage == "ocr":
+            args.until = "recognize"
+        elif plan.stage in {"audit", "extract", "compare", "fix", "review", "translate"}:
+            args.until = "translate"
+        if plan.stage == "render":
+            args.redraw = True
+        if plan.stage == "bilingual" and (not args.traditional or args.traditional.ocr != "vision"):
+            raise DomainError("OPTIONS_REQUIRED", "Choose full-page vision", 422)
+        if plan.stage in REUSE_ONLY and args.traditional and args.traditional.sends_images:
+            raise DomainError("OPTIONS_REQUIRED", "Use saved OCR without an image provider", 422)
+        if plan.stage != "run" and (args.replan or not args.traditional or getattr(args, "reviewed", None)):
+            raise DomainError("OPTIONS_REQUIRED", "Invalid stage combination", 422)
     pages, preview = _selection(project, args)
+    if (
+        plan
+        and plan.stage in {"audit", "compare", "review", "fix", "extract", "translate", "ocr"}
+        and getattr(args, "visual_service", None)
+    ):
+        raise DomainError("OPTIONS_REQUIRED", "Visual review requires rendering", 422)
     if args.mask and (len(pages) != 1 or not args.page_id):
         raise DomainError("MASK_PAGE_REQUIRED", "Bind a mask to a single page using --page-id", 422)
     if args.until != "review" and (args.mask or args.strip_height or args.accept_passed or args.redraw):
@@ -140,6 +183,14 @@ def start_run(project, journal, args):
     local_model = getattr(args, "local_model", None)
     if local_model and (not local or not getattr(args, "local_translator", None)):
         raise DomainError("OPTIONS_REQUIRED", "Local translation needs an installed model and local mode")
+    if plan and plan.affected and len(pages) != 1:
+        raise DomainError("OPTIONS_REQUIRED", "Select one page to retry selected regions", 422)
+    if plan and plan.stage in {"review", "fix", "compare", "extract", "bilingual"} and local:
+        raise DomainError("CLOUD_DISABLED", "This stage requires explicit authorization", 403)
+    if plan and plan.auto_review and local:
+        raise DomainError("CLOUD_DISABLED", "Review requires text authorization", 403)
+    if plan and plan.stage == "translate" and local and not local_model:
+        raise DomainError("CLOUD_DISABLED", "Authorize text translation or select a local model", 403)
     if local and preview["translation_pages"] and not local_model:
         raise DomainError("CLOUD_DISABLED", "A missing or outdated script requires consent to send text", 403)
     reviewed = None
@@ -160,7 +211,7 @@ def start_run(project, journal, args):
             raise DomainError("SCRIPT_LOCK_CONFLICT", "Cannot replace locked text")
         line = args.reviewed[0]
         check_region(line.approx_bbox, page)
-        if line.speaker or line.tone or line.is_mark or line.reading_order != 1:
+        if line.is_mark or line.reading_order != 1:
             raise DomainError("VALIDATION_ERROR", "Only the selected text may be submitted", 422)
         reviewed = Transcript(
             page_id=page.id,
@@ -173,7 +224,9 @@ def start_run(project, journal, args):
             raise DomainError("EDIT_CONFLICT", "Reviewed draft requires an unscripted page")
         reviewed = bind_observations(page, VisionPage(has_text=True, items=args.reviewed))
     target = None
-    if traditional and traditional.sends_images:
+    if (traditional and traditional.sends_images) or (
+        not traditional and getattr(args, "vision_service", None)
+    ):
         if local or not args.allow_images or not args.allow_cloud or reviewed:
             raise DomainError("CLOUD_DISABLED", "Authorize image uploads separately", 403)
         if not args.vision_model:
@@ -197,7 +250,21 @@ def start_run(project, journal, args):
         )
     if preview["translation_pages"] and not args.host_root and not local_model:
         raise DomainError("HOST_REQUIRED", "Select the trusted AiNiee-Next root for translation", 422)
+    visual = getattr(args, "visual_service", None)
+    if plan and plan.visual_api and not visual:
+        raise DomainError("OPTIONS_REQUIRED", "Missing visual review preset", 422)
+    if visual:
+        if (
+            local
+            or not args.allow_images
+            or not args.allow_cloud
+            or (traditional and not traditional.visual_check)
+        ):
+            raise DomainError("CLOUD_DISABLED", "Review requires explicit image authorization", 403)
+        visual.check()
     options = Options(
+        language=plan,
+        visual_target=digest([visual.url, visual.model]) if visual else None,
         traditional=traditional,
         region_id=region_id,
         region_revision=pages[0].revision if region_id else None,
@@ -219,7 +286,7 @@ def start_run(project, journal, args):
     if not traditional:
         CloudProvider(options.vision_model, timeout=args.timeout)
         require_credentials(
-            vision=bool(preview["recognition_pages"] or preview["render_pages"]),
+            vision=not target and bool(preview["recognition_pages"] or preview["render_pages"]),
             edit=bool(preview["render_pages"]),
         )
     if args.mask:
@@ -235,7 +302,7 @@ def start_run(project, journal, args):
         [page.id for page in pages],
         reviewed=reviewed,
         page_revisions={page.id: page.revision for page in pages}
-        if options.replan or (traditional and traditional.workflow != "manual")
+        if plan or options.replan or (traditional and traditional.workflow != "manual")
         else None,
     )
 
@@ -282,6 +349,10 @@ def execute(project: ProjectStore, args):
                 direction=args.direction,
                 ocr=args.ocr,
                 auto_repair=not args.no_auto_repair,
+                visual_check=bool(getattr(args, "visual_service", None)),
+                workflow="auto"
+                if getattr(args, "language", None) and args.language.stage in {"run", "render", "bilingual"}
+                else "manual",
                 lettering=lettering,
             )
             if args.engine == "traditional"
@@ -304,18 +375,37 @@ def execute(project: ProjectStore, args):
                 raise DomainError(
                     "CLOUD_AUTHORIZATION_REQUIRED", "Use the same authorization as the original job", 422
                 )
-            if old.options.traditional and old.options.traditional.sends_images:
+            if old.options.language and old.options.language != getattr(args, "language", None):
+                raise DomainError("HOST_RULES_CHANGED", "Use original job settings")
+            if old.options.visual_target and not args.allow_images:
+                raise DomainError("CLOUD_DISABLED", "Confirm visual review", 403)
+            if old.options.recognition_target:
                 if not args.allow_images:
                     raise DomainError("CLOUD_DISABLED", "Resume requires --allow-images", 403)
-                service = vision_service(old.options.vision_model)
+                service = getattr(args, "vision_service", None) or vision_service(old.options.vision_model)
                 if digest([service.url, service.model]) != old.options.recognition_target:
                     raise DomainError(
                         "PROVIDER_ENDPOINT_INVALID", "Cannot resume with a different image provider", 422
                     )
+            if old.options.visual_target:
+                visual = getattr(args, "visual_service", None)
+                if not visual or digest([visual.url, visual.model]) != old.options.visual_target:
+                    raise DomainError("PROVIDER_ENDPOINT_INVALID", "Visual review preset changed", 422)
             if not old.options.traditional:
-                CloudProvider(old.options.vision_model, timeout=args.timeout)
+                CloudProvider(
+                    old.options.vision_model,
+                    timeout=args.timeout,
+                    service=getattr(args, "vision_service", None),
+                )
             job = journal.resume(args.job_id, retry_unknown=args.retry_unknown, max_calls=args.max_calls)
-        pipeline = Pipeline(project, job, args.host_root, args.timeout)
+        pipeline = Pipeline(
+            project,
+            job,
+            args.host_root,
+            args.timeout,
+            service=getattr(args, "vision_service", None),
+            visual_service=getattr(args, "visual_service", None),
+        )
         if job.options.local_model:
             pipeline.host = args.local_translator
             pipeline.rules = pipeline.host.rules

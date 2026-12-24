@@ -23,7 +23,7 @@ class VisionPage(Model):
 
     @model_validator(mode="after")
     def check_presence(self):
-        if self.has_text != bool(self.items):
+        if self.items and not self.has_text:
             raise ValueError("Text presence disagrees with observed items")
         return self
 
@@ -150,7 +150,7 @@ def checked_translation(
                 update={
                     "target_text": protected.target_text if protected else translated.target_text,
                     "locked": bool(protected),
-                    "layout": protected.layout if protected else None,
+                    "layout": protected.layout if protected else translated.layout,
                 }
             )
         )

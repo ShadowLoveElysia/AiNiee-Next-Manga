@@ -12,9 +12,9 @@ from .errors import DomainError
 from .jobs import exclusive
 from .layers import prepare, lettering_layers, flatten
 from .margins import keep
-from .models import SetScript, Model, PageScript, Revision, Id, LetteringOptions
+from .models import SetScript, Model, PageScript, Revision, Id, LetteringOptions, LayerManifest
 from .planning import stale_pages, validate_positions
-from .rendering import working, _png
+from .rendering import working, _png, InkArchive
 from .review import _validated_script
 from .vision_models import HIGHRES, _model
 
@@ -34,7 +34,7 @@ class ComposeRequest(SetScript):
     auto_repair: bool = Field(default=False, strict=True, exclude=True)
 
 
-class SaveDrawing(SetScript):
+class SaveDrawing(SetScript, LayerManifest):
     asset_id: Id
     clean_plate: Id
 
@@ -136,13 +136,20 @@ def save(project, page_id, body):
         _, paper = _paper(project, page, script.items, getattr(body, "auto_repair", False))
         paper.lettering = getattr(body, "lettering", paper.lettering)
         plan = {}
+        archive = InkArchive(project)
         result, _ = flatten(
-            paper, script.items, "auto", lambda: None, plan, language=snapshot.project.target_language
+            paper,
+            script.items,
+            "auto",
+            lambda: None,
+            plan,
+            language=snapshot.project.target_language,
+            capture=archive,
         )
         with result:
             plate = ingest_asset(project, BytesIO(_png(paper.clean)))
             asset = ingest_asset(project, BytesIO(_png(result)))
-        request = SaveDrawing(**body.model_dump(), asset_id=asset.id, clean_plate=plate.id)
+        request = SaveDrawing(**body.model_dump(), asset_id=asset.id, clean_plate=plate.id, ink=archive.items)
         receipt = project.edit(page.project_id, request, "compose", page_id)
         updated = project.page(page_id)
         if updated.revision != receipt.page_revision:

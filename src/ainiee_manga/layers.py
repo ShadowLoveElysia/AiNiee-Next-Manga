@@ -215,15 +215,18 @@ def lettering_layers(paper, items, direction, checkpoint, *, language=""):
                 tile.paste((color, color, color, 255), (0, 0, *alpha.size), alpha)
             else:
                 tile.putalpha(alpha)
+            record["color"] = color
             yield key, record, tile
 
 
-def flatten(paper, items, direction, checkpoint, plan, *, language=""):
+def flatten(paper, items, direction, checkpoint, plan, *, language="", capture=None):
     result = paper.clean.copy()
     printed = {}
     for key, record, tile in lettering_layers(paper, items, direction, checkpoint, language=language):
         with tile:
             result.alpha_composite(tile, dest=record["bounds"][:2])
+            if capture is not None:
+                capture(key, record, tile)
         plan[key] = record
         printed[key] = record["printed"]
     return result, printed

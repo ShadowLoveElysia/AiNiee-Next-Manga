@@ -19,6 +19,8 @@ from .export import export_volume, _pages, _write_cbz
 from .delivery import deliver, report_for
 from .host import HostTranslator
 from .jobs import FINISHED, Journal, Traditional, exclusive
+from .language import LanguagePlan, language_status, saved_transcript
+from .language_session import translator, accept_proposal
 from .local_stages import ProjectSnapshot, local_router
 from .mode_cli import start_run
 from .preview import ComposeRequest, Draft, preview, save
@@ -49,11 +51,17 @@ class RegionOCR(ProjectSnapshot):
     ocr: Literal["rapidocr", "hayai"]
 
 
+class ApplyVariant(ProjectSnapshot):
+    items: list[Id] | None = Field(default=None, min_length=1, max_length=1000)
+
+
 class QueuedVolume(ProjectSnapshot):
     project_id: Id
 
 
 class SubmitJob(ProjectSnapshot):
+    language: LanguagePlan | None = None
+    visual_service: VisionService | None = Field(default=None, exclude=True)
     queue: list[QueuedVolume] = Field(default_factory=list, max_length=19)
     vision_service: VisionService | None = Field(default=None, exclude=True)
     allow_images: bool = Field(default=False, strict=True)
@@ -69,6 +77,8 @@ class SubmitJob(ProjectSnapshot):
 
 
 class Recovery(ProjectSnapshot):
+    language: LanguagePlan | None = None
+    visual_service: VisionService | None = Field(default=None, exclude=True)
     job_id: Id
     decision: Literal["retry", "skip", "resume"]
     traditional: Traditional | None = None
@@ -133,13 +143,18 @@ def _recover(project, journal, config, request):
         and journal.details(job.id)["terminate_requested"]
     ):
         return journal.skip_unknown(job.id)
+    if request.language != opts.language:
+        raise DomainError("HOST_RULES_CHANGED", "Restore the original language settings")
     if request.traditional != opts.traditional or opts.local_only == request.allow_cloud or opts.local_model:
         raise DomainError("CLOUD_DISABLED", "Resume with the original scope")
     if not opts.local_only and not config:
         raise DomainError("HOST_REQUIRED", "Host unavailable")
-    if bool(not opts.traditional or opts.traditional.sends_images) != request.allow_images:
+    if (
+        bool(not opts.traditional or opts.traditional.sends_images or opts.visual_target)
+        != request.allow_images
+    ):
         raise DomainError("CLOUD_DISABLED", "Confirm the original image scope")
-    if opts.traditional and opts.traditional.sends_images:
+    if opts.recognition_target:
         service = request.vision_service or vision_service(opts.vision_model)
         service.check()
         if digest([service.url, service.model]) != opts.recognition_target:
@@ -148,8 +163,17 @@ def _recover(project, journal, config, request):
         raise DomainError("CLOUD_DISABLED", "Unexpected image service")
     elif not opts.traditional and (not config or config.vision_model != opts.vision_model):
         raise DomainError("PROVIDER_ENDPOINT_INVALID", "Use the same vision model")
+    if opts.visual_target:
+        service = request.visual_service
+        if not service or digest([service.url, service.model]) != opts.visual_target:
+            raise DomainError("PROVIDER_ENDPOINT_INVALID", "Use the original visual review preset")
+    for role, signature in (("rules", job.advice_rules), ("review", job.review_rules)):
+        if signature and (
+            not config or translator(config.host_root, opts, role).describe(snapshot.project) != signature
+        ):
+            raise DomainError("HOST_RULES_CHANGED", "Restore original job settings")
     if job.text_rules and not opts.local_only:
-        host = HostTranslator(config.host_root, volume_index=opts.volume_index)
+        host = translator(config.host_root, opts)
         if host.describe(snapshot.project) != job.text_rules:
             raise DomainError("HOST_RULES_CHANGED", "Restore the original translation profile")
     if (request.decision in {"retry", "skip"}) != (job.status == "outcome_unknown"):
@@ -178,6 +202,7 @@ def _start(project, journal, config, request):
         if config
         else None,
         vision_service=request.vision_service,
+        visual_service=request.visual_service,
         local_only=not request.allow_cloud,
         **request.model_dump(exclude={"action", "traditional", "reviewed", "queue"}),
         reviewed=request.reviewed,
@@ -187,7 +212,11 @@ def _start(project, journal, config, request):
         mask=None,
         strip_height=None,
         accept_passed=False,
-        until="translate" if mode and mode.workflow == "manual" else "review",
+        until="translate"
+        if mode
+        and mode.workflow == "manual"
+        and not (request.language and request.language.stage == "render")
+        else "review",
         retries=0 if request.mark_id or request.region_id else 1,
         timeout=180,
     )
@@ -196,7 +225,13 @@ def _start(project, journal, config, request):
 
 def _publish(project, job, journal):
     mode = job.options.traditional
-    if job.status not in FINISHED or not mode or mode.workflow == "manual":
+    if (
+        job.status not in FINISHED
+        or not mode
+        or mode.workflow == "manual"
+        or job.options.until != "review"
+        or job.pages != project.metadata().page_order
+    ):
         return
     try:
         # The project only receives a new directory. Downloads are rebuilt from
@@ -241,7 +276,15 @@ def _execute(
                 # Bind every queued volume to its translation settings before sending any text.
                 for current, journal, job in pending:
                     journal.checkpoint(job)
-                    host = HostTranslator(config.host_root, volume_index=job.options.volume_index)
+                    if job.options.language and job.options.language.stage in {
+                        "ocr",
+                        "bilingual",
+                        "review",
+                        "audit",
+                        "render",
+                    }:
+                        continue
+                    host = translator(config.host_root, job.options)
                     job.text_rules = host.describe(current.metadata())
                     journal.save(job)
             for current, journal, job in pending:
@@ -252,6 +295,7 @@ def _execute(
                         config.host_root if config else None,
                         180,
                         service=request.vision_service,
+                        visual_service=request.visual_service,
                     ).execute()
                 _publish(current, job, journal)
                 if job.status not in FINISHED:
@@ -275,6 +319,35 @@ def _execute(
 def desk_router(store: Store, execution: WebExecution | None):
     router = APIRouter(prefix="/v1/projects/{project_id}")
     router.include_router(local_router(store))
+
+    @router.get("/language")
+    def language_info(project_id: str):
+        return language_status(store.project(project_id))
+
+    @router.get("/jobs/{job_id}/original/{page_id}")
+    def source_for_job(project_id: str, job_id: Id, page_id: Id):
+        project = store.project(project_id)
+        page = project.page(page_id)
+        data = Journal(project).transcript(job_id, page_id)
+        if data.get("page_id") != page.id or data.get("source_sha256") != page.source.content_hash:
+            raise DomainError("TRANSCRIPT_INVALID", "Source image changed", 422)
+        return data
+
+    @router.get("/pages/{page_id}/transcript")
+    def original_text(project_id: str, page_id: Id):
+        project = store.project(project_id)
+        return saved_transcript(project, project.page(page_id))
+
+    @router.post("/jobs/{job_id}/apply/{page_id}")
+    def apply_variant(project_id: str, job_id: Id, page_id: Id, body: ApplyVariant):
+        project = store.project(project_id)
+        with exclusive(project):
+            if project.bootstrap(project_id).snapshot_cursor != body.expected_cursor:
+                raise DomainError("EDIT_CONFLICT", "Refresh the project")
+            job = Journal(project).get(job_id)
+            if job.status not in FINISHED:
+                raise DomainError("JOB_INCOMPLETE", "Wait for completion")
+            return {"revision": accept_proposal(project, job, page_id, body.items)}
 
     @router.get("/jobs/{job_id}/report")
     def volume_report(project_id: str, job_id: Id):
@@ -413,12 +486,18 @@ def desk_router(store: Store, execution: WebExecution | None):
                 and body.max_calls == 1
             ):
                 raise DomainError("OPTIONS_REQUIRED", "Choose exactly one mark for text translation")
-        if body.traditional and body.traditional.sends_images:
+        if (body.traditional and body.traditional.sends_images) or (
+            not body.traditional and body.vision_service
+        ):
             if not body.allow_cloud or not body.allow_images or body.reviewed or not body.vision_service:
                 raise DomainError("CLOUD_DISABLED", "Image recognition requires a confirmed provider", 403)
             body.vision_service.check()
-        elif body.allow_images or body.vision_service:
+        elif body.vision_service or (body.traditional and body.allow_images and not body.visual_service):
             raise DomainError("VALIDATION_ERROR", "Unexpected image service", 422)
+        if body.visual_service and not (
+            body.allow_images and body.allow_cloud and (not body.traditional or body.traditional.visual_check)
+        ):
+            raise DomainError("CLOUD_DISABLED", "Visual review not authorized", 403)
         if not body.traditional and (not execution or not execution.vision_model or not body.allow_cloud):
             raise DomainError("CLOUD_DISABLED", "Cloud execution requires explicit authorization", 403)
         if body.reviewed and not (
@@ -444,11 +523,15 @@ def desk_router(store: Store, execution: WebExecution | None):
         if (
             body.traditional
             and body.traditional.visual_check
-            and (not automated or body.traditional.ocr != "vision")
+            and (not automated or (body.traditional.ocr != "vision" and not body.visual_service))
         ):
             raise DomainError("OPTIONS_REQUIRED", "Visual review requires whole-page vision consent", 422)
         if automated and (
-            body.page_id or body.action != "run" or body.reviewed or body.region_id or body.mark_id
+            (body.page_id and not body.language)
+            or body.action != "run"
+            or body.reviewed
+            or body.region_id
+            or body.mark_id
         ):
             raise DomainError("OPTIONS_REQUIRED", "Automatic delivery requires a whole volume", 422)
         if body.queue and (not automated or body.volume_index + len(body.queue) > 1_000_000):

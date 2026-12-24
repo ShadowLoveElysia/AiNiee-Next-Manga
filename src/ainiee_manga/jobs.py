@@ -12,6 +12,7 @@ from pydantic import Field
 from .errors import DomainError
 from .models import FailureInfo, Digest, Id, JobState, JobSummary, Model, Nonempty, LetteringOptions
 from .planning import Transcript
+from .language import LanguagePlan, usage
 from .storage import encode, identifier, now
 
 if TYPE_CHECKING:
@@ -47,6 +48,7 @@ class Traditional(Model):
 
 
 class Options(Model):
+    language: LanguagePlan | None = Field(default=None, exclude_if=lambda v: v is None)
     region_id: Id | None = Field(default=None, exclude_if=lambda v: v is None)
     region_revision: int | None = Field(default=None, exclude_if=lambda v: v is None)
     mark_id: Id | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -55,6 +57,7 @@ class Options(Model):
         default=None, exclude_if=lambda x: x is None
     )
     traditional: Traditional | None = Field(default=None, exclude_if=lambda x: x is None)
+    visual_target: Digest | None = Field(default=None, exclude_if=lambda v: v is None)
     recognition_target: Digest | None = Field(default=None, exclude_if=lambda x: x is None)
     local_only: bool = Field(default=False, exclude_if=lambda x: not x)
     vision_model: Nonempty
@@ -70,6 +73,8 @@ class Options(Model):
 
 
 class Attempt(Model):
+    input_tokens: int | None = None
+    output_tokens: int | None = None
     seq: int
     page_id: Id
     stage: str
@@ -81,6 +86,7 @@ class Attempt(Model):
 
 
 class JobDetails(JobSummary):
+    usage: dict[str, dict] = Field(default_factory=dict)
     region_text: str | None = Field(default=None, exclude_if=lambda v: v is None)
     options: Options
     results: dict[Id, dict]
@@ -102,6 +108,10 @@ class Job(Model):
     page_revisions: dict[Id, int] = Field(default_factory=dict, exclude_if=lambda v: not v)
     diagnostic: FailureInfo | None = Field(default=None, exclude_if=lambda v: v is None)
     devices: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    generated_memory: bool = Field(default=False, exclude_if=lambda x: not x)
+    story: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    advice_rules: Digest | None = Field(default=None, exclude_if=lambda v: v is None)
+    review_rules: Digest | None = Field(default=None, exclude_if=lambda v: v is None)
     text_rules: Digest | None = Field(default=None, exclude_if=lambda v: v is None)
     reviewed: Transcript | None = Field(default=None, exclude_if=lambda x: x is None)
     id: Id
@@ -208,7 +218,7 @@ class Journal:
     def interrupted(self, job):
         """Inspect an abandoned automatic job only while holding the project lock."""
         mode = job.options.traditional
-        if job.status != "running" or not mode or mode.workflow == "manual":
+        if job.status != "running" or (not job.options.language and (not mode or mode.workflow == "manual")):
             return job
         with self.project.connect() as conn:
             pending = conn.execute(
@@ -231,7 +241,9 @@ class Journal:
             attempts = [
                 dict(row)
                 for row in conn.execute(
-                    """SELECT seq,page_id,stage,status,error,started,finished,fingerprint
+                    """SELECT seq,page_id,stage,status,error,started,finished,fingerprint,
+                   COALESCE(json_extract(result,'$.metrics.input_tokens'),json_extract(result,'$.input_tokens')) AS input_tokens,
+                   COALESCE(json_extract(result,'$.metrics.output_tokens'),json_extract(result,'$.output_tokens')) AS output_tokens
                    FROM attempts WHERE job_id=? ORDER BY seq""",
                     (job_id,),
                 )
@@ -253,10 +265,8 @@ class Journal:
                 json.loads(row[0])
                 for row in conn.execute("SELECT body FROM reports WHERE job_id=? ORDER BY rowid", (job_id,))
             ]
-        if (
-            job.status == "running"
-            and job.options.traditional
-            and job.options.traditional.workflow != "manual"
+        if job.status == "running" and (
+            job.options.language or (job.options.traditional and job.options.traditional.workflow != "manual")
         ):
             try:
                 with exclusive(self.project):
@@ -270,6 +280,7 @@ class Journal:
             "results": job.results,
             "reports": reports,
             "attempts": attempts,
+            "usage": usage(attempts, job.options.language),
             "region_text": region_text,
             "cancel_requested": cancelled == 1 and job.status == "running",
             "pause_requested": cancelled == 2 and job.status == "running",

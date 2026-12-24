@@ -42,6 +42,7 @@ def _configuration(settings, request):
 
     config = TaskConfig()
     config.initialize(settings)
+    config.active_rules_profile = settings.get("active_rules_profile", "default")
     config.source_language = _language(request["source_language"])
     config.target_language = _language(request["target_language"])
     # Resolve the timeline before TextProcessor compiles exclusions and replacements.
@@ -51,9 +52,24 @@ def _configuration(settings, request):
     config.dynamic_glossary_switch = False
     config.user_thread_counts = 1
     config.auto_set_output_path = False
-    config.rag_enabled = False
-    config.translation_consistency_enhancement = False
+    plan = request.get("language") or {}
+    config.rag_enabled = bool(
+        plan.get("consistency", True)
+        and (plan["rag"] if plan.get("rag") is not None else settings.get("rag_enabled", False))
+    )
+    if request.get("role") == "rules":
+        config.disable_rule_runtime_payload()
+        return config
     config.prepare_for_translation(TaskType.TRANSLATION)
+    enabled = plan.get("tools")
+    if enabled is None:
+        enabled = getattr(config, "translation_consistency_enhancement", False)
+    config.translation_consistency_enhancement = bool(
+        request.get("role", "text") == "text"
+        and plan.get("consistency", True)
+        and enabled
+        and config.platforms[config.target_platform].get("api_format") == "OpenAI"
+    )
     if not config.model or not config.target_language:
         raise ValueError("Incomplete translation configuration")
     return config
@@ -76,6 +92,8 @@ def _fingerprint(config):
         "prompt_dictionary_switch",
         "translation_prompt_selection",
         "translation_memory_switch",
+        "translation_consistency_enhancement",
+        "rag_enabled",
         "auto_process_text_code_segment",
         "pre_line_counts",
         "tokens_limit_switch",
@@ -93,7 +111,7 @@ def _fingerprint(config):
     )
     body = {key: getattr(config, key, None) for key in keys}
     body.update({key: value for key, value in vars(config).items() if key.startswith("character_recall_")})
-    platform = config.platforms[config.target_platform]
+    platform = config.platforms.get(getattr(config, "target_platform", None), {})
     body["inference"] = {
         key: platform.get(key)
         for key in (
@@ -110,11 +128,11 @@ def _fingerprint(config):
             "max_output_tokens",
         )
     }
-    origin = urlsplit(config.base_url or "")
-    body["origin"] = [origin.scheme, origin.hostname, origin.port]
+    origin = urlsplit(getattr(config, "base_url", "") or "")
+    body["origin"] = [origin.scheme, origin.hostname, origin.port, origin.path]
     templates = sorted(Path("Resource/Prompt/Translate").glob("*.txt"))
     body["templates"] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in templates}
-    body["protocol"] = 1
+    body["protocol"] = 2
     return hashlib.sha256(json.dumps(body, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
@@ -131,6 +149,15 @@ def _batches(config, request):
     manager = CacheManager(subscribe_events=False)
     file = CacheFile(storage_path="page.txt", file_project_type="Txt")
     previous = request["previous"]
+    for row in request.get("references", []):
+        file.items.append(
+            CacheItem(
+                text_index=len(file.items) + 1,
+                source_text=row[1],
+                translated_text=row[2],
+                translation_status=TranslationStatus.TRANSLATED,
+            )
+        )
     for page in previous:
         for item in page["items"]:
             file.items.append(
@@ -146,13 +173,24 @@ def _batches(config, request):
             CacheItem(
                 text_index=len(file.items) + 1,
                 source_text=item["source_text"],
-                extra={"item_id": item["item_id"], "speaker": item["speaker"], "tone": item["tone"]},
+                extra={
+                    "item_id": item["item_id"],
+                    "speaker": item["speaker"],
+                    "tone": item["tone"],
+                    "addressee": item.get("addressee", ""),
+                },
             )
         )
     manager.project.add_file(file)
     executor = TaskExecutor(PluginManager(), manager, None, None)
     executor.config = config
     executor.build_translation_memory_index()
+    memory = None
+    if config.translation_consistency_enhancement:
+        from ModuleFolders.Service.TaskExecutor.ConsistencyMemory import ConsistencyMemory
+
+        memory = ConsistencyMemory(manager.project, config, False)
+        memory.state.update(request.get("memory", {}))
     executor.request_limiter.set_limit(
         config.tpm_limit,
         config.rpm_limit,
@@ -176,16 +214,33 @@ def _batches(config, request):
         task.task_id = f"page-{number}"
         task.file_path_full = file.storage_path
         task.set_items(chunk)
+        task.manga_memory = memory
+        task._runtime_rag_project = manager.project
+        if memory:
+            task.set_consistency_context_provider(lambda: dict(memory.state))
         task.set_previous_items(context)
         before, after = executor._build_character_recall_window(file.storage_path, chunk)
         hints = [*summaries, *(item.translated_text for item in context[-5:] if item.translated_text)]
+        if request.get("references"):
+            refs = json.dumps(request["references"], ensure_ascii=False)
+            hints.append("历史称呼及相似对白，仅作参考，当前术语优先 " + refs)
+        if not memory and request.get("memory"):
+            from ModuleFolders.Domain.PromptBuilder.PromptBuilder import PromptBuilder
+
+            hints.append(PromptBuilder.build_translation_consistency_context(config, request["memory"]))
         for index, item in enumerate(chunk, 1):
             speaker, tone = item.extra["speaker"], item.extra["tone"]
             if speaker and getattr(config, "character_recall_switch", True):
                 before.append(CacheItem(source_text=speaker))
-            if speaker or tone:
+            recipient = item.extra.get("addressee", "")
+            if recipient:
+                before.append(CacheItem(source_text=recipient))
+            if speaker or tone or recipient:
                 hints.append(
-                    json.dumps({"line": index, "speaker": speaker, "tone": tone}, ensure_ascii=False)
+                    json.dumps(
+                        {"line": index, "speaker": speaker, "tone": tone, "addressee": recipient},
+                        ensure_ascii=False,
+                    )
                 )
         task.set_character_recall_items(before, after)
         task.set_translation_memory_provider(executor.get_translation_memory_references)
@@ -257,9 +312,22 @@ def _translate_batches(config, request, targets):
             evidence = {}
             platform["_attempt_diagnostic"] = evidence
             try:
-                failed, _, content, _, _ = LLMRequester().sent_request(
-                    task.messages, task.system_prompt, platform
-                )
+                if task.manga_memory:
+                    from ModuleFolders.Infrastructure.LLMRequester.OpenaiRequester import OpenaiRequester
+
+                    failed, _, answer, inp, out = OpenaiRequester().request_openai_tool_call(
+                        task.messages,
+                        task.system_prompt,
+                        platform,
+                        task._build_translation_consistency_tools(),
+                        "submit_translation_consistency",
+                    )
+                    if not failed:
+                        content = task._normalize_translation_from_tool(answer["translation"])
+                else:
+                    failed, _, content, inp, out = LLMRequester().sent_request(
+                        task.messages, task.system_prompt, platform
+                    )
             except Exception:
                 raise StageFailure({"reason": "unconfirmed", "partial": bool(targets)}) from None
             if not failed:
@@ -271,27 +339,50 @@ def _translate_batches(config, request, targets):
             if not content:
                 raise Rejected
             checked = _checked_lines(task, content)
+            for field, value in (("input_tokens", inp), ("output_tokens", out)):
+                request[field] = request.get(field, 0) + int(value or 0)
             for item, text in zip(task.items, checked, strict=True):
                 item.translated_text = text
                 item.translation_status = TranslationStatus.TRANSLATED
                 targets[item.extra["item_id"]] = text
+            if task.manga_memory:
+                request["memory"] = task.manga_memory.commit(
+                    task.items, answer.get("story_summary"), answer.get("character_info")
+                )
         except Exception:
             raise StageFailure({"reason": "decode", "partial": bool(targets)}) from None
     return targets
 
 
 def _run(request):
-    from ModuleFolders.Infrastructure.TaskConfig.ConfigProfileService import load_effective_config
+    from Tools.APIServer.comic_language import selected_config, guide, audit, analyze
 
-    config = _configuration(load_effective_config(create_missing=False), request)
+    settings = selected_config(request)
+    config = _configuration(settings, request)
     digest = _fingerprint(config)
     result = {"version": 1, "rules_digest": digest}
-    if request["operation"] == "translate":
+    if request.get("rules_digest") and digest != request["rules_digest"]:
+        return 3, None
+    if request["operation"] == "audit":
+        result["extra"] = audit(config, request["items"])
+    elif request["operation"] == "guide":
+        result["extra"] = guide(config, request)
+    elif request["operation"] in {"review", "extract"}:
+        try:
+            result["extra"] = analyze(config, settings, request)
+        except (ValueError, KeyError, TypeError):
+            return 5, {"reason": "decode"}
+        except Exception:
+            return 5, {"reason": "unconfirmed"}
+    elif request["operation"] == "translate":
         if digest != request["rules_digest"]:
             return 3, None
         try:
             result["targets"] = _translate(config, request)
             result["cursor"] = config.apikey_index
+            result["extra"] = {
+                k: request[k] for k in ("memory", "input_tokens", "output_tokens") if k in request
+            }
         except StageFailure as exc:
             return 5, exc.diagnostic
         except Exception:
@@ -308,7 +399,14 @@ def main():
     with os.fdopen(output, "wb") as stream:
         try:
             request = json.load(sys.stdin)
-            if request["version"] != 1 or request["operation"] not in {"describe", "translate"}:
+            if request["version"] != 1 or request["operation"] not in {
+                "describe",
+                "translate",
+                "guide",
+                "review",
+                "audit",
+                "extract",
+            }:
                 return 2
             status, result = _run(request)
         except Exception:
