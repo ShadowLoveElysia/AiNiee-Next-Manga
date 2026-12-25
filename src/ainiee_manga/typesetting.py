@@ -39,6 +39,7 @@ class SourceTypography:
     handwritten: bool = False
     weight: float | None = None
     emphasis: bool | None = None
+    columns: tuple[int, ...] = ()
 
 
 @lru_cache(maxsize=1)
@@ -191,6 +192,7 @@ def _break_lines(paragraph, measure, frame, step, gap, size, contour, prefer_col
                     score += 3 * max(0, _COLUMN_AIR - air / size) + drift / size
                 if prefer_columns and count == 1:
                     score += 1.2 if dialogue else 2.2
+                score += paragraph.flow_cost(rows)
                 if not best or score < best[0]:
                     best = (score, rows, bands)
     return best
@@ -313,6 +315,10 @@ def _metrics(paragraph, path, size, japanese):
             if b > t:
                 top, bottom = min(top, t), max(bottom, b)
             length = font.getlength(chunk)
+        if index + 1 in paragraph.cues:
+            length = max(1, round(size * 0.24))
+            glyphs[-1] = None
+            heads[index] = 0
         if index + 1 in paragraph.hidden:
             trims[index + 1] = length
         advances.append(advances[-1] + length)
@@ -346,6 +352,8 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
             x, y = cross, start_y
             strip = Image.new("L", (step, int(measure(a, b))))
             for j in range(a, b - int(b in paragraph.hidden)):
+                if j + 1 in paragraph.cues:
+                    continue
                 chunk, font, rotate, punct = glyphs[j]
                 left, t, r, bot = font.getbbox(chunk)
                 if r == left or bot == t:
@@ -397,6 +405,11 @@ def _draw(paragraph, path, size, bounds, metrics, plan):
                     "start": start,
                     "end": end,
                     **({"display_end": visible_end} if visible_end != end else {}),
+                    **(
+                        {"skip": [units[i - 1].start for i in sorted(paragraph.cues) if a < i < b]}
+                        if any(a < i < b for i in paragraph.cues)
+                        else {}
+                    ),
                     "origin": (x, y),
                     "ink": (x + box[0], y + box[1], x + box[2], y + box[3]),
                 }
@@ -558,6 +571,7 @@ def lettering(
         chinese=chinese,
         punctuation=punctuation,
         source_text=source_text if balance and not fixed and len(text) <= 320 else None,
+        columns=source.columns if source and contour else (),
     )
     style = face_style if paragraph.chinese else ""
     path = _choose(

@@ -157,7 +157,7 @@ def plan_areas(clean, original, items, checkpoint, *, instances=None, outside=No
     return areas
 
 
-def _profile(ink):
+def _profile(ink, *, columns=None):
     """Measure typical line width, length and inter-line gap, discounting ruby and specks."""
     import numpy as np
 
@@ -182,6 +182,8 @@ def _profile(ink):
     for a, b in zip(starts, ends, strict=True):
         positions = np.flatnonzero(ink[:, a:b].any(axis=1))
         lengths.append(positions[-1] - positions[0] + 1)
+        if columns is not None and b - a >= 0.62 * typical and lengths[-1] >= 0.8 * typical:
+            columns.append(int(lengths[-1]))
     gap = np.median(starts[1:] - ends[:-1]) if len(starts) > 1 else 0
     return int(typical), float(np.median(lengths)), float(gap)
 
@@ -198,11 +200,12 @@ def measure_source(tile, support=None):
         return "auto", None
     ys, xs = np.where(ink)
     w, h = 1 + int(xs.max() - xs.min()), 1 + int(ys.max() - ys.min())
-    cw, ch, cg = _profile(ink)
+    columns = []
+    cw, ch, cg = _profile(ink, columns=columns)
     rh, rw, rg = _profile(ink.T)
     # In a short single column, a narrow ruby run can look like two long rows.
     ruby = cg == 0 and h >= 1.2 * w and ch >= 1.8 * cw and 1.25 * cw <= w <= 1.8 * cw
-    if ruby or (cw and ch >= 3 * cw and cg > rg and cg >= 1.5 * rg):
+    if h >= 3.5 * w or ruby or (cw and ch >= 3 * cw and cg > rg and cg >= 1.5 * rg):
         direction = "vertical"
     elif rh and rw >= 3 * rh and rg > cg and rg >= 1.5 * cg:
         direction = "horizontal"
@@ -234,6 +237,7 @@ def measure_source(tile, support=None):
         cg / width if direction == "vertical" else 0,
         handwritten=not bold and handwritten_ink(gray, ink),
         weight=weight,
+        columns=tuple(reversed(columns)) if direction == "vertical" else (),
     )
 
 
@@ -270,6 +274,30 @@ def _auto_direction(item, hint, language):
         return "horizontal"
 
 
+def trim_art(clean, box):
+    """Leave clearance above line art entering an exterior caption from below."""
+    import cv2
+    import numpy as np
+
+    x, y, r, b = box
+    w, h = r - x, b - y
+    if not 30 <= w <= 420 or not 50 <= h <= 640:
+        return None
+    with clean.crop(box) as tile:
+        gray = np.asarray(tile.convert("L"))
+    if np.mean(gray >= 210) < 0.83:
+        return None
+    _, _, parts, _ = cv2.connectedComponentsWithStats((gray < 115).astype("uint8"))
+    tops = [
+        int(t)
+        for _, t, width, height, area in parts[1:]
+        if t + height >= h - 1 and 0.62 * h <= t <= 0.94 * h and width >= 0.12 * w and area >= 20
+    ]
+    if tops:
+        return (x, y, r, y + min(tops) - 3)
+    return None
+
+
 def fit(
     item,
     region,
@@ -283,6 +311,7 @@ def fit(
     source=None,
     lettering_options=None,
     outside=False,
+    inset=None,
 ):
     x, y, r, b = item.approx_bbox
     original = (x, y, r, b)
@@ -311,6 +340,8 @@ def fit(
         source = None
     if page_size is not None:
         preferred = min(preferred or page_size, page_size)
+    if inset and not region and automatic:
+        x, y, r, b = inset
     if style:
         if style.bounds:
             x, y, r, b = style.bounds

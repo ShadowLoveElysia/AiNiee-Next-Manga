@@ -162,6 +162,148 @@ def _note_text(image, box, checkpoint):
         return s if readings[0] == readings[1] else ""
 
 
+def leading_kana(image, box, instances, checkpoint):
+    """Look for an isolated kana just outside the first column, strictly inside a white balloon."""
+    from .hayai import read_crop
+    import numpy as np
+    from .information import _contains_center
+
+    x, y, r, b = box
+    if not instances or not 28 <= r - x <= 210 or not 1.4 * (r - x) <= b - y <= 550:
+        return None
+    bubble = next(
+        (it for it in instances if it.role == "bubble" and it.mask and _contains_center(it, box)), None
+    )
+    if not bubble:
+        return None
+    left, top, right, bottom = bubble.bounds
+    size = min(56, (r - x) // 2)
+    strip = (r, y, min(right - 4, r + size + 2), min(bottom - 3, y + size + 4))
+    if strip[2] - r < 14 or strip[3] - y < 14 or y < top + 2 or r < left:
+        return None
+    if any(
+        highres._overlap(strip, it.bounds)
+        for it in instances
+        if it.role in {"text", "sfx"} and it.bounds != box
+    ):
+        return None
+    with image.crop(strip) as tile:
+        if tile.getextrema()[3][0] != 255:
+            return None
+        gray = np.asarray(tile.convert("L"))
+        yy, xx = np.where(gray < 130)
+        if not len(xx) or (gray > 243).mean() < 0.69:
+            return None
+        a, t, c, d = int(xx.min()), int(yy.min()), int(xx.max() + 1), int(yy.max() + 1)
+        if (
+            min(a, t, tile.width - c, tile.height - d) < 2
+            or min(c - a, d - t) < 12
+            or not 0.48 <= (c - a) / (d - t) <= 1.25
+        ):
+            return None
+        if a > d - t or t > size // 2 or not 0.16 <= len(xx) / ((c - a) * (d - t)) <= 0.58:
+            return None
+        scope = bubble.mask.crop((r + a - left - 1, y + t - top - 1, r + c - left + 1, y + d - top + 1))
+        if scope.getextrema()[0] == 0:
+            return None
+        values = []
+        with tile.crop((a, t, c, d)) as glyph:
+            for scale in (1, 2):
+                checkpoint()
+                with glyph.resize(
+                    (glyph.width * scale, glyph.height * scale), Image.Resampling.LANCZOS
+                ) as large:
+                    with ImageOps.expand(large, 8 * scale, "white") as padded:
+                        values.append(read_crop(padded).strip())
+        if values[0] == values[1] and re.fullmatch("[ぁ-ん]", values[0]):
+            return values[0], (r + a, y + t, r + c, y + d)
+    return None
+
+
+def corner_for_item(image, item, instances, checkpoint):
+    """Only inspect a HighRes detection, never a user-drawn extension or an effect."""
+    from .hayai import available
+
+    if not instances or item.is_mark or item.block_type != "dialogue" or not available():
+        return None
+    x, y, r, b = item.approx_bbox
+    region = next(
+        (
+            it
+            for it in instances
+            if it.role == "text"
+            and it.mask
+            and it.bounds[:2] == (x, y)
+            and it.bounds[3] == b
+            and it.bounds[2] <= r
+        ),
+        None,
+    )
+    if region is None:
+        return None
+    try:
+        return leading_kana(image, region.bounds, instances, checkpoint)
+    except DomainError as exc:
+        if exc.code not in {"HAYAI_MISSING", "HAYAI_FAILED", "OCR_LIMIT"}:
+            raise
+    return None
+
+
+def recover_corners(image, observed, instances, checkpoint):
+    if not instances:
+        return observed
+    lines = observed.items.copy()
+    for i, item in enumerate(lines):
+        corner = corner_for_item(image, item, instances, checkpoint)
+        if not corner:
+            continue
+        char, (_, _, right, _) = corner
+        x, y, r, b = item.approx_bbox
+        if item.source_text.startswith(char) or r >= right or len(item.source_text) >= 16384:
+            continue
+        new = (x, y, right + 2, b)
+        if any(highres._overlap(new, line.approx_bbox) for j, line in enumerate(lines) if i != j):
+            continue
+        lines[i] = item.model_copy(update={"approx_bbox": new, "source_text": char + item.source_text})
+    return observed.model_copy(update={"items": lines})
+
+
+def handwritten_groups(image, instances, checkpoint):
+    """Flag clusters of handwritten dialogue for review. Never authorize erasure from an SFX box."""
+    from .hayai import read_crop
+
+    effects = [it.bounds for it in instances if it.role == "sfx"]
+    if len(effects) < 3:
+        return []
+    found = []
+    for panel in sorted((it.bounds for it in instances if it.role == "panel"), key=highres._area)[:12]:
+        boxes = [b for b in effects if highres._overlap(panel, b) >= 0.85 * highres._area(b)]
+        if not 3 <= len(boxes) <= 14:
+            continue
+        x, y, r, b = zip(*boxes, strict=True)
+        bounds = min(x), min(y), max(r), max(b)
+        if highres._area(bounds) > 480_000 or any(highres._overlap(bounds, q) for q in found):
+            continue
+        if any(
+            it.role == "text" and highres._overlap(bounds, it.bounds) > 0.1 * highres._area(it.bounds)
+            for it in instances
+        ):
+            continue
+        with image.crop(bounds) as tile:
+            checkpoint()
+            with ImageOps.expand(tile, 5, "white") as framed:
+                text = read_crop(framed).strip()
+            if (
+                6 <= len(text) <= 48
+                and len(re.findall("[ぁ-ん]", text)) >= 4
+                and re.search("[㐀-鿿]|さい|です|ます|だよ", text)
+            ):
+                found.append(bounds)
+        if len(found) == 3:
+            break
+    return found
+
+
 def recover_notes(image, language, observed, instances, checkpoint):
     """Recheck uncovered panel lettering at local scale without lowering global thresholds."""
     from .repair import note_mask

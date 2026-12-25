@@ -109,6 +109,7 @@ def recognition_revision(ocr, *, edge=False):
     paths = [Path(os.environ["AINIEE_MANGA_REC_MODEL"])] if os.environ.get("AINIEE_MANGA_REC_MODEL") else []
     revisions = []
     if ocr == "hayai":
+        revisions.append("local-quantity-cells-1")
         paths.extend(hayai._MODEL.glob("*"))
         detector = _model(HIGHRES)
         if detector:

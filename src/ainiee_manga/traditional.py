@@ -97,7 +97,12 @@ def _repair(
         raise
     if checks:
         checks.clean_edges(item, tile, removal, support)
-    repair.apply(tile, original, box, removal, checkpoint, panel=panel)
+    try:
+        repair.apply(tile, original, box, removal, checkpoint, panel=panel)
+    except DomainError as exc:
+        if item and exc.code == "BACKGROUND_COMPLEX":
+            exc.details.setdefault("item_id", item.item_id)
+        raise
     return removal.ink, removal.em, removal.mode != "solid", removal.mask
 
 
@@ -181,6 +186,9 @@ def _inspect_render(original, result, page, plan, printed, checks, language, enh
     from .autocheck import OCR_ERRORS, matches_layout
 
     def recheck(item, seen):
+        if checks.visible_marks(result, item, plan[item.item_id], seen):
+            checks.repairs[item.item_id].append("visible_marks")
+            return True
         if item.locked or (seen == item.source_text and seen != item.target_text):
             return False
         if matches_layout(item, plan[item.item_id], seen):
@@ -211,6 +219,22 @@ def _inspect_render(original, result, page, plan, printed, checks, language, enh
     report = assess(original, result, page.script, observed, checks.allowed, printed=printed, recheck=recheck)
     if run.job.options.traditional.visual_check:
         report = _visual_review(run, page, original, result, printed, checks, report, language)
+    if checks.enabled:
+        from .quantities import corroborate, mismatch
+        from .source_review import _JAPANESE
+
+        japanese = run.metadata.source_language.casefold() in _JAPANESE
+        for it in page.script.items:
+            if it.item_id not in plan or it.is_mark or it.block_type == "sfx":
+                continue
+            if mismatch(it.source_text, it.target_text):
+                checks.issues[it.item_id].append("quantity_mismatch")
+            if enhanced and japanese and local_ocr.available() and not it.locked:
+                alternate = corroborate(original, it.approx_bbox, it.source_text, checks.checkpoint)
+                if alternate != it.source_text:
+                    checks.issues[it.item_id].append("quantity_uncertain")
+        if checks.notes:
+            report.issues.append("possible_handwriting")
     for key, record in plan.items():
         if record["size"] < 10:
             checks.issues[key].append("small_type")
@@ -261,8 +285,77 @@ def _visual_review(run, page, original, result, printed, checks, local, language
     return local
 
 
+def _compose_with_fallback(run, page, original, check):
+    """Retry only local, item-scoped failures. A skipped box remains part of the saved script."""
+    from .autocheck import PageChecks
+    from .margins import keep
+
+    mode = run.job.options.traditional
+    items = page.script.items.copy()
+    skipped = {}
+    while True:
+        plan = {}
+        checks = PageChecks(original.size, mode.auto_repair, check)
+        archive = InkArchive(run.project)
+        try:
+            output = compose_page(
+                original,
+                items,
+                mode.direction,
+                check,
+                plan=plan,
+                language=run.metadata.target_language,
+                checks=checks,
+                lettering=mode.lettering,
+                capture=archive,
+            )
+        except DomainError as exc:
+            if (
+                not mode.auto_repair
+                or mode.workflow == "manual"
+                or len(skipped) >= 8
+                or exc.code not in {"BACKGROUND_COMPLEX", "TEXT_OVERFLOW"}
+            ):
+                raise
+            key = exc.details.get("item_id")
+            index = next((i for i, it in enumerate(items) if it.item_id == key), None)
+            if index is None:
+                raise
+            it = items[index]
+            if it.locked or it.layout or keep(it, original.size) or it.mark_translated:
+                raise
+            items[index] = it.model_copy(update={"keep_original": True})
+            if all(keep(i, original.size) for i in items):
+                raise
+            skipped[key] = exc.code
+            check()
+            continue
+        if mode.ocr == "hayai" and mode.auto_repair:
+            from . import highres, source_review, hayai
+            from .autocheck import OCR_ERRORS
+
+            if run.metadata.source_language.casefold() in source_review._JAPANESE and hayai.available():
+                try:
+                    checks.notes = source_review.handwritten_groups(
+                        original, highres.detect(original, check) or (), check
+                    )
+                except DomainError as exc:
+                    if exc.code not in OCR_ERRORS:
+                        raise
+                    checks.notes = []
+        for key, reason in skipped.items():
+            checks.issues[key].extend(["partial_lettering", reason])
+        for it in items:
+            if keep(it, original.size):
+                checks.allowed.paste(0, it.approx_bbox)
+        for key in run.job.source_checks.get(page.id, {}).get("shortened", []):
+            checks.repairs[key].append("shorten")
+        effective = page.model_copy(update={"script": page.script.model_copy(update={"items": items})})
+        return output, plan, checks, archive, effective
+
+
 def render_traditional(run, page, conflicts=()):
-    from .autocheck import BLOCKING, PageChecks
+    from .autocheck import BLOCKING
     from .margins import keep
 
     journal, job = run.journal, run.job
@@ -277,28 +370,23 @@ def render_traditional(run, page, conflicts=()):
     with working(run.project, page.source) as original:
         if all(keep(it, original.size) for it in page.script.items):
             return {"state": "preserved", "script_hash": page.script_hash}
-        plan = {}
-        checks = PageChecks(original.size, mode.auto_repair, check)
-        for item_id in job.source_checks.get(page.id, {}).get("shortened", []):
-            checks.repairs[item_id].append("shorten")
-        archive = InkArchive(run.project)
-        clean, result, textured, printed = compose_page(
-            original,
-            page.script.items,
-            mode.direction,
-            check,
-            plan=plan,
-            language=language,
-            checks=checks,
-            lettering=mode.lettering,
-            capture=archive,
-        )
+        output, plan, checks, archive, effective = _compose_with_fallback(run, page, original, check)
+        clean, result, textured, printed = output
         with clean, result:
             check()
             job.stage = "proofread"
             journal.save(job)
             report = _inspect_render(
-                original, result, page, plan, printed, checks, language, mode.ocr == "hayai", conflicts, run
+                original,
+                result,
+                effective,
+                plan,
+                printed,
+                checks,
+                language,
+                mode.ocr == "hayai",
+                conflicts,
+                run,
             )
             check()
             plate = ingest_asset(run.project, BytesIO(_png(clean)))
@@ -315,6 +403,7 @@ def render_traditional(run, page, conflicts=()):
                     "layout": plan,
                     "textured": textured,
                     "repair_attempts": dict(checks.attempts),
+                    **({"note_bounds": checks.notes} if checks.notes else {}),
                     "repairs": dict(checks.repairs),
                     **report.model_dump(),
                 },

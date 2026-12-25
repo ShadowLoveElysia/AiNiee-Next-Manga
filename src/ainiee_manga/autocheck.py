@@ -11,11 +11,12 @@ from .errors import DomainError
 from .margins import keep, peripheral
 from .models import LayoutStyle
 from .planning import digest
-from .typesetting import _VERTICAL
+from .typesetting import _VERTICAL, _WAVES
 
 # Normalize display forms only. NFKC would also fold numbers and names.
 _PUNCTUATION = str.maketrans("，！？：；（）", ",!?:;()")
 _UPRIGHT = {vertical: regular for regular, vertical in _VERTICAL.items()}
+_WAVE_ALIASES = str.maketrans({c: "~" for c in _WAVES})
 
 
 def _printed_text(text, *, vertical=False):
@@ -23,6 +24,19 @@ def _printed_text(text, *, vertical=False):
     if vertical:
         text = dialogue_marks(text)
     return text.replace("・・・", "…").replace("···", "…").replace("...", "…")
+
+
+def visible_text(text, line):
+    skip = set(line.get("skip", ()))
+    return "".join(
+        text[i]
+        for i in range(line["start"], line.get("display_end", line["end"]))
+        if not (i in skip and text[i] == "，")
+    )
+
+
+def _marks_only(text):
+    return 0 < len(text) <= 12 and all(c in "？！!?…︙⋯.．。・·︕︖" or c in _WAVES for c in text)
 
 
 def matches_layout(item, plan, seen):
@@ -39,7 +53,7 @@ def matches_layout(item, plan, seen):
     for line in plan["lines"]:
         if expected[end : line["start"]].strip():
             return False
-        parts.append(expected[line["start"] : line.get("display_end", line["end"])])
+        parts.append(visible_text(expected, line))
         end = line["end"]
     return (
         bool(parts)
@@ -74,6 +88,42 @@ class PageChecks:
         self.attempts = defaultdict(list)
         self.repairs = defaultdict(list)
         self.issues = defaultdict(list)
+        self.mark_masks = {}
+        self.notes = []
+
+    def record_marks(self, item, record, alpha):
+        if not self.enabled or item.locked or not _marks_only(item.target_text):
+            return
+        x, y = record["bounds"][:2]
+        a, b, r, d = alpha.getbbox()
+        if len(self.mark_masks) < 128 and (r - a) * (d - b) <= 250_000:
+            self.mark_masks[item.item_id] = ((x + a, y + b, x + r, y + d), alpha.crop((a, b, r, d)))
+
+    def visible_marks(self, result, item, plan, seen):
+        """Only trust a punctuation fallback when its actual high-contrast ink matches the rendered shape."""
+        record = self.mark_masks.get(item.item_id)
+        if not record or item.locked or (seen is not None and not _marks_only(seen)):
+            return False
+        if seen and _printed_text(seen).translate(_WAVE_ALIASES) != _printed_text(item.target_text).translate(
+            _WAVE_ALIASES
+        ):
+            return False
+        import numpy as np
+
+        box, mask = record
+        with result.crop(box) as tile:
+            if tile.getextrema()[3][0] != 255:
+                return False
+            gray = np.asarray(tile.convert("L"))
+        ink = np.asarray(mask)
+        actual = gray < 128 if plan["color"] == 0 else gray >= 128
+        expected = ink >= 128
+        return (
+            expected.sum() >= 6
+            and (ink >= 192).any()
+            and not np.any((ink >= 192) & ~actual)
+            and np.count_nonzero(expected ^ actual) <= 0.08 * np.count_nonzero(expected)
+        )
 
     def attempt(self, item, reason):
         if not self.enabled or item.locked or len(self.attempts[item.item_id]) >= MAX_PASSES:
@@ -178,7 +228,7 @@ class PageChecks:
                         parts = local_ocr.recognize(padded, "", self.checkpoint, for_layout=False).items
                         seen = "".join(part.source_text for part in parts)
             if not seen or _printed_text(seen.strip(), vertical=vertical) != _printed_text(
-                item.target_text[line["start"] : line.get("display_end", line["end"])], vertical=vertical
+                visible_text(item.target_text, line), vertical=vertical
             ):
                 return False
         return True

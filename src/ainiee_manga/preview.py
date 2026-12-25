@@ -57,6 +57,7 @@ def _paper(project, page, items, auto_repair=False):
     geometry = _geometry(items, dims)
     plate_id = None
     if page.script and _geometry(page.script.items, dims) == geometry:
+        active = {i.item_id for i in items if not keep(i, dims)}
         plate_id = next(
             (
                 c.clean_plate
@@ -65,11 +66,15 @@ def _paper(project, page, items, auto_repair=False):
                 and c.script_hash == page.script_hash
                 and c.script_revision == page.script_revision
                 and c.status != "stale"
+                and (not c.ink or {i.item_id for i in c.ink} == active)
             ),
             None,
         )
     versions = tuple(str(_model(k)) for k in (HIGHRES, "ctd", "bubble-seg", "lama"))
-    editable = [(it.item_id, it.locked, bool(it.layout)) for it in items] if auto_repair else None
+    editable = [
+        (it.item_id, it.locked, bool(it.layout), it.block_type, it.source_text if auto_repair else None)
+        for it in items
+    ]
     key = digest([page.source.id, geometry, versions, plate_id, editable])
     checks = PageChecks(dims, True, lambda: None) if auto_repair else None
     with _lock:

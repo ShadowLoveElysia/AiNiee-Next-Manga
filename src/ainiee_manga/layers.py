@@ -5,7 +5,7 @@ from PIL import Image, ImageChops
 from . import highres, repair
 from .autocheck import PageChecks
 from .errors import DomainError
-from .layout import fit, measure_source, plan_areas
+from .layout import fit, measure_source, plan_areas, trim_art
 from .lettering_style import dialogue_weights, outline_mask, outline_width
 from .typesetting import SourceTypography
 from .margins import keep, protect
@@ -21,6 +21,7 @@ class Paper:
     checks: PageChecks | None = None
     lettering: LetteringOptions = field(default_factory=LetteringOptions)
     outside: set[str] = field(default_factory=set)
+    insets: dict = field(default_factory=dict)
 
 
 def prepare(original, items, checkpoint, *, plate=None, checks=None):
@@ -33,6 +34,7 @@ def prepare(original, items, checkpoint, *, plate=None, checks=None):
     styles = {}
     sources = {}
     notes = set()
+    supported = set()
     area = 0
     for item in active:
         checkpoint()
@@ -45,6 +47,29 @@ def prepare(original, items, checkpoint, *, plate=None, checks=None):
         ):
             raise DomainError("TEXT_OVERFLOW", "Adjust text regions", details={"item_id": item.item_id})
         support = highres.support(instances, item.approx_bbox)
+        if support is not None:
+            supported.add(item.item_id)
+        if (
+            support is not None
+            and checks
+            and checks.enabled
+            and not item.layout
+            and not item.locked
+            and any("ぁ" <= c <= "ん" for c in item.source_text)
+        ):
+            from .source_review import corner_for_item
+
+            corner = corner_for_item(original, item, instances, checkpoint)
+            if corner:
+                letter, (a, t, c, d) = corner
+                if item.source_text.startswith(letter) and r == c + 2:
+                    with original.crop((a, t, c, d)) as glyph:
+                        support.paste(
+                            glyph.convert("L").point(lambda v: 255 if v < 140 else 0), (a - x, t - y)
+                        )
+                    checks.repairs[item.item_id].append("corner")
+                else:
+                    checks.issues[item.item_id].append("residual_ink")
         if item.tone == "手写" and support is None:
             notes.add(item.item_id)
         with original.crop(item.approx_bbox) as tile:
@@ -88,7 +113,25 @@ def prepare(original, items, checkpoint, *, plate=None, checks=None):
         if inside
         else {}
     )
-    return Paper(clean, styles, areas, sources, checks, outside=outside)
+    insets = {}
+    if instances:
+        for it in active:
+            key = it.item_id
+            if (
+                key not in areas
+                and not it.layout
+                and not it.locked
+                and styles[key][2]
+                and styles[key][0] == 0
+                and it.block_type == "dialogue"
+                and key in supported
+            ):
+                inset = trim_art(clean, it.approx_bbox)
+                if inset:
+                    insets[key] = inset
+                    if checks:
+                        checks.repairs[key].append("art_inset")
+    return Paper(clean, styles, areas, sources, checks, outside=outside, insets=insets)
 
 
 def _line_boxes(alpha, x, y, stroke):
@@ -117,6 +160,7 @@ def _fit_item(paper, item, direction, language, page_size=None):
         source=paper.sources.get(key),
         lettering_options=paper.lettering,
         outside=key in paper.outside,
+        inset=paper.insets.get(key),
     )
 
 
@@ -240,6 +284,8 @@ def lettering_layers(paper, items, direction, checkpoint, *, language=""):
             else:
                 tile.putalpha(alpha)
             record["color"] = color
+            if paper.checks:
+                paper.checks.record_marks(item, record, alpha)
             yield key, record, tile
 
 

@@ -82,7 +82,11 @@ $first = $volume.pages[0]
 
 竖排短句遇到两个可用列时，在不拆开受保护词组的前提下优先平衡列长。中文竖排对白在默认和精简模式下会把紧跟中文的半角句点、冒号和分号按中文标点显示，保留数字与网址中的分隔符。人工换行、固定字号和锁定框沿用已有规则。
 
-默认 `--punctuation breaks` 仅在换行或换列时隐藏逗号。选择 `original` 保留标点，选择 `compact` 还会隐藏末尾的逗号和中文句号。数字之间的逗号、问叹号和省略号保留。自动竖排参考 [fushi-layout 的换行测量](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/layout/breaking.rs)和[竖排标点定位](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/layout/vertical_flow.rs)，按可见字形收紧列首开括号、列末闭括号的留白。测量、预览和合成共用断点和显示范围，原译稿中的标点保持不变。
+自动和智能工作流开启本地自动修复时，个别区域背景复杂或放不下译文会保留原框像素，其他框可继续嵌字。局部候选只供复核，报告使用 `partial_lettering` 标明对应的框和失败原因。每页最多隔离八个框。所有框均失败、指定排版、手工锁定或全页安全检查不通过时仍需人工处理。
+
+日文 Hayai 识别开启自动修复后，程序会用本地识别头在两种缩放下复核紧凑数字和单位。已有译稿只提示可疑数字和单位，不自动改写。高分辨率检测还会复核白底气泡右上角的孤立假名，并标出可能包含对白的成组手写拟声词区域。只有已确认可归属的文字才会进入清字掩膜。
+
+默认 `--punctuation breaks` 仅在换行或换列时隐藏逗号。选择 `original` 保留标点，选择 `compact` 时，中文漫画翻译会提示模型用全角逗号标出自然停顿。自动竖排以词组、数量单位和停顿为先，参考原稿的列长。换列处不印逗号，列内停顿留小空隙，末尾的逗号和中文句号也会隐藏。数字之间的逗号、问叹号和省略号保留。自动竖排参考 [fushi-layout 的换行测量](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/layout/breaking.rs)和[竖排标点定位](https://github.com/hajisensai/fushi-layout/blob/3bf1274810a5be22a28701941049ac98159ba0fa/crates/fl_engine/src/layout/vertical_flow.rs)，按可见字形收紧列首开括号、列末闭括号的留白。测量、预览和合成共用断点和显示范围，原译稿中的标点保持不变。
 
 随附 [5 个开源字体家族及其许可](src/ainiee_manga/fonts/NOTICE.md)，无需系统安装。全局 `AINIEE_MANGA_FONT` 或各用途的 `AINIEE_MANGA_FONT_DIALOGUE`、`AINIEE_MANGA_FONT_EMPHASIS`、`AINIEE_MANGA_FONT_HANDWRITING`、`AINIEE_MANGA_FONT_XIAOLAI`、`AINIEE_MANGA_FONT_THOUGHT`、`AINIEE_MANGA_FONT_NARRATION`、`AINIEE_MANGA_FONT_EFFECT` 可指定本机字体。手写、语气与标题判断仍需抽查。
 

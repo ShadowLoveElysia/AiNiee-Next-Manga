@@ -113,6 +113,9 @@ class Pipeline:
                 timeout=self.timeout,
                 **({"language": self.job.options.language} if self.job.options.language else {}),
             )
+            mode = self.job.options.traditional
+            if mode and mode.lettering and mode.lettering.punctuation == "compact":
+                self.host.compact_dialogue = True
             self.rules = self.host.describe(self.metadata)
             if self.job.text_rules and self.job.text_rules != self.rules:
                 raise DomainError("HOST_RULES_CHANGED", "Translation settings changed")
@@ -247,11 +250,15 @@ class Pipeline:
         else:
             self.job.stage = "recognize"
             self.journal.save(self.job)
+
+            def checkpoint():
+                self.journal.checkpoint(self.job)
+
             with working(self.project, page.source) as image:
                 observed = local_ocr.recognize(
                     image,
                     self.metadata.source_language,
-                    lambda: self.journal.checkpoint(self.job),
+                    checkpoint,
                     detect_blocks=self.job.options.traditional.ocr == "hayai",
                     edge=edge,
                     review=crosscheck and mode.ocr == "hayai",
@@ -259,6 +266,15 @@ class Pipeline:
                         self.job.options.traditional.ocr
                     ),
                 )
+                if mode.ocr == "hayai" and mode.auto_repair and observed.items:
+                    from . import highres, source_review
+                    from .quantities import review_observations
+
+                    if self.metadata.source_language.casefold() in source_review._JAPANESE:
+                        observed = source_review.recover_corners(
+                            image, observed, highres.detect(image, checkpoint), checkpoint
+                        )
+                        observed = review_observations(image, observed, checkpoint)
                 if crosscheck:
                     if not page.script:
                         observed = discard_duplicate_marks(observed)
@@ -268,7 +284,7 @@ class Pipeline:
                             image,
                             self.metadata.source_language,
                             observed,
-                            lambda: self.journal.checkpoint(self.job),
+                            checkpoint,
                             mode.ocr,
                         )
                     except DomainError as exc:

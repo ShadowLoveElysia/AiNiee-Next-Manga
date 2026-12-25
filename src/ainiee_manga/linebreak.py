@@ -11,7 +11,8 @@ _CLOSE = frozenset(
     "—―–，。、？！：；…）》〉」』】”’!?.:;,)]}︐︒︑︕︖︓︔︶﹂﹄︾﹀︼ー〜～ぁぃぅぇぉっゃゅょァィゥェォッャュョ"
 )
 _KEEP = re.compile(
-    r"\d+(?:[.,:/]\d+)*(?:[ \u00a0]?(?:[a-zA-Z°]+|[%％℃]|公里|公斤|千米|厘米|分钟|小時|小时|[年月日时時分秒岁歳元円人個个米克話话]))?"
+    r"\d+(?:[.,:/]\d+)*(?:[ \u00a0]?(?:[a-zA-Z°]+|[%％℃]|[万萬亿億](?:日元|美元|元|円|人)?"
+    r"|公里|公斤|千米|厘米|分钟|小時|小时|[年月日时時分秒岁歳元円人個个米克話话]))?"
     r"|[^\W\d_]+(?:['’.-][^\W\d_]+)*",
     re.UNICODE,
 )
@@ -126,6 +127,24 @@ def _costs(text, protected):
     return costs
 
 
+_COMPOUND = re.compile(r"可[㐀-鿿]{1,2}性|(?:叫做?|名为|稱為|称为)([㐀-鿿]{2,4})(?=的)")
+_SHORT_TITLE = re.compile(r"[“「『《〈【][㐀-鿿A-Za-z0-9]{1,5}[”」』》〉】]")
+_SUFFIX = re.compile(r"[㐀-鿿]{2}[机機器性化者员員奖獎]")
+
+
+def _phrase_words(text, costs):
+    """Keep a short quoted label or a derived noun together when the dictionary misses it."""
+    for pattern, weight in ((_COMPOUND, 3.0), (_SHORT_TITLE, 5.0)):
+        for match in pattern.finditer(text):
+            start, end = match.span(1 if match.lastindex else 0)
+            for position in range(start + 1, end):
+                costs[position] = max(costs.get(position, 0), weight)
+    for match in _SUFFIX.finditer(text):
+        position = match.end() - 1
+        if position - 1 in costs and position + 1 not in costs:
+            costs[position] = max(costs.get(position, 0), 2.8)
+
+
 class Paragraph:
     def __init__(
         self,
@@ -137,6 +156,7 @@ class Paragraph:
         chinese=False,
         punctuation="original",
         source_text=None,
+        columns=(),
     ):
         self.text = text
         self.units = list(_units(text, vertical, chinese))
@@ -182,7 +202,85 @@ class Paragraph:
             if (self.display[unit.end - 1] in _PAUSE or i in self.hidden)
             and 0 < self.content[i] < self.content[-1]
         }
+        self.columns = ()
+        self.cues = set()
+        if (
+            self.dialogue
+            and vertical
+            and punctuation == "compact"
+            and not self.align_left
+            and not re.search(r"[\r\n]", text)
+            and len(self.units) <= 80
+        ):
+            # Numeric separators stay visible and cannot become a column boundary.
+            for number in re.finditer(r"\d+(?:[，,.:：．]\d+)+", text):
+                self.costs.update(dict.fromkeys(range(number.start() + 1, number.end()), 90))
+            self.cues = {
+                i
+                for i in self.hidden
+                if text[self.units[i - 1].start] == "，"
+                and i < len(self.units)
+                and (text[self.units[i].start].isalnum() or text[self.units[i].start] in "《〈“「『【（")
+            }
+            if 2 <= len(columns) <= 8 and min(columns) > 0 and self.content[-1] >= 4:
+                self.columns = columns
+            if self.cues or self.columns:
+                _phrase_words(text, self.words)
         self.penalties = [None] + [self.penalty(i) for i in range(1, len(self.units) + 1)]
+
+    def flow_cost(self, rows):
+        """Keep the source rhythm as a soft preference after Chinese word boundaries."""
+        # Reward usable pauses without promoting a one-character interjection to its own column.
+        missed = sum(
+            2 <= self.content[cue] <= self.content[-1] - 2 and all(end != cue for _, end in rows)
+            for cue in self.cues
+        )
+        pause_cost = 2.8 * missed if self.content[-1] >= 6 else 0
+        if not self.columns:
+            return pause_cost
+        count = len(rows)
+        goal = min(len(self.columns), max(1, round(self.content[-1] / 3.2)))
+        if len(self.columns) == 2 and self.content[-1] >= 5:
+            goal = 2
+        cost = pause_cost + 1.9 * abs(count - goal)
+        if count < goal:
+            cost += 0.35 * (goal - count)
+        for start, end in rows:
+            if self.content[end] - self.content[start] < 2 and end not in self.pauses:
+                cost += 1.4
+        return cost
+
+    def phrase_cost(self, end, row, count):
+        if not self.columns and not self.cues:
+            return 0
+        cost = 0
+        if row < count - 1:
+            if self.cues and end not in self.pauses:
+                cost += 0.62
+            if self.columns:
+                k = (row + 1) * len(self.columns) / count
+                i = int(k)
+                target = (sum(self.columns[:i]) + (k - i) * self.columns[i]) / sum(self.columns)
+                cost += min(0.85, abs(self.content[end] - target * self.content[-1]) * 0.21)
+            if 0 < end < len(self.units):
+                pos = self.units[end].start
+                head = self.text[pos]
+                if head in "的們们" or (head in "地得" and pos + 1 not in self.words):
+                    cost += 2.1
+                if head in "了吧啊吗嗎嘛呀呢啦哦" and (
+                    pos + 1 == len(self.text) or not self.text[pos + 1].isalnum()
+                ):
+                    cost += 2
+                if pos in self.words:
+                    cost += 2
+            if (
+                row == count - 2
+                and self.content[-1] >= 4 * count
+                and self.content[-1] - self.content[end] < 3
+                and end not in self.pauses
+            ):
+                cost += 1.5
+        return cost
 
     def penalty(self, end):
         if end == len(self.units):
@@ -290,6 +388,8 @@ class Paragraph:
                     cost = 0 if hard else self.penalties[end]
                     if cost is None or cost >= 90 or (cost >= 60 and not emergency):
                         continue
+                    if exact:
+                        cost += self.phrase_cost(end, row, len(widths))
                     # Compare only ordinary word boundaries. Keep stronger linguistic constraints intact.
                     if balance_pair and row == 0 and end < count and cost < 1:
                         cost += 0.10 * abs(2 * self.content[end] - self.content[-1])

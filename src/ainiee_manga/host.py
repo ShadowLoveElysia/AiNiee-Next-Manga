@@ -71,6 +71,7 @@ class HostTranslator:
         self, root: Path, *, volume_index: int = 1, timeout: float = 180, language=None, role="text"
     ):
         self.language = language
+        self.compact_dialogue = False
         self.role = role
         self.memory = {}
         self.metrics = {}
@@ -91,6 +92,7 @@ class HostTranslator:
         payload = encode(
             {
                 "version": 1,
+                **({"compact_dialogue": True} if self.compact_dialogue else {}),
                 **({"language": self.language.model_dump(), "role": self.role} if self.language else {}),
                 "operation": operation,
                 "volume_index": self.volume_index,

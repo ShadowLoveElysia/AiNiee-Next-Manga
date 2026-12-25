@@ -10,6 +10,37 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
+COMIC_CUES = (
+    "仅对中文漫画对白，按原文的语气和语义停顿翻译。用全角逗号标出自然换列点，"
+    "例如称呼之后、分句之间。短句无需硬加逗号。不要按固定字数切分，不要拆开人名、"
+    "词组或数字和单位。保留问号、叹号、省略号、拖音、数值、单位和原有的数字分隔符。"
+    "普通对白末尾通常不加句号。不要自行换行或输出排版说明。保持原有条目顺序、数量和返回格式。"
+)
+
+
+def _chinese(language):
+    return language.strip().casefold().replace("_", "-").split("-")[0] in {
+        "zh",
+        "chinese",
+        "simplified chinese",
+        "traditional chinese",
+        "中文",
+        "简体中文",
+        "繁體中文",
+    }
+
+
+def add_comic_cues(task, language):
+    if not _chinese(language):
+        return
+    from ModuleFolders.Infrastructure.Tokener.Tokener import Tokener
+
+    if COMIC_CUES in (task.system_prompt or ""):
+        return
+    task.system_prompt = (task.system_prompt or "").rstrip() + "\n\n" + COMIC_CUES
+    task.request_tokens_consume = Tokener.calculate_tokens(task, task.messages, task.system_prompt)
+
+
 class StageFailure(Exception):
     def __init__(self, diagnostic):
         self.diagnostic = diagnostic
@@ -246,6 +277,8 @@ def _batches(config, request):
         task.set_translation_memory_provider(executor.get_translation_memory_references)
         task.set_source_context_items([CacheItem(source_text=hint) for hint in hints])
         task.prepare(config.target_platform)
+        if request.get("compact_dialogue"):
+            add_comic_cues(task, request["target_language"])
         yield task
 
 
@@ -360,6 +393,8 @@ def _run(request):
     settings = selected_config(request)
     config = _configuration(settings, request)
     digest = _fingerprint(config)
+    if request.get("compact_dialogue") and _chinese(request["target_language"]):
+        digest = hashlib.sha256((digest + COMIC_CUES).encode()).hexdigest()
     result = {"version": 1, "rules_digest": digest}
     if request.get("rules_digest") and digest != request["rules_digest"]:
         return 3, None
