@@ -188,7 +188,7 @@ def _profile(ink, *, columns=None):
     return int(typical), float(np.median(lengths)), float(gap)
 
 
-def measure_source(tile, support=None):
+def measure_source(tile, support=None, *, annotation=False):
     """Read direction and character scale before removing the source lettering."""
     import numpy as np
 
@@ -214,11 +214,15 @@ def measure_source(tile, support=None):
     elif w >= h * 1.2:
         direction = "horizontal"
     else:
-        return "auto", None
+        direction = "auto"
 
     width, length = (cw, ch) if direction == "vertical" else (rh, rw)
-    if support is None or length < 1.8 * width:
+    if support is None:
         return direction, None
+    handwritten = handwritten_ink(gray, ink, annotation=annotation)
+    if direction == "auto" or length < 1.8 * width:
+        # A compact note can have a clear pen style but no reliable size or column grid.
+        return direction, SourceTypography(None, False, 0, handwritten=True) if handwritten else None
     if width < 16:
         # Several long, separate columns can establish a compact label's
         # size even when its strokes are too thin to infer font weight.
@@ -235,7 +239,7 @@ def measure_source(tile, support=None):
         round(width * 1.1),
         bold,
         cg / width if direction == "vertical" else 0,
-        handwritten=not bold and handwritten_ink(gray, ink),
+        handwritten=handwritten,
         weight=weight,
         columns=tuple(reversed(columns)) if direction == "vertical" else (),
     )
@@ -324,7 +328,7 @@ def fit(
     automatic = not item.locked and not (style and (style.bounds or style.font_size))
     face_style = text_style(item, source, lettering_options, outside=outside) if automatic else ""
     auto_dialogue = automatic and item.block_type == "dialogue"
-    if not auto_dialogue:
+    if not auto_dialogue or (source and source.size is None):
         source = None
     typical = max(14, round(size[0] / 39))
     if region and item.block_type == "dialogue":

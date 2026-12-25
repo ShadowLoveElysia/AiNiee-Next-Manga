@@ -14,6 +14,10 @@ def peripheral(box, size, text=""):
     corner = (x >= w * 0.77 or r <= w * 0.23) and (b <= h * 0.055 or y >= h * 0.945)
     if corner and b - y <= min(h * 0.034, w * 0.055) and 1.6 * (b - y) <= r - x <= w * 0.22:
         return True
+    if b <= h * 0.13 and re.fullmatch(
+        r"\d{1,4}(?:/\d{1,4}){1,2}\s*MOBILE\s*\d{1,2}[:：]\d{2}", text.strip(), re.I
+    ):
+        return True
     edge = y >= h * 0.91 or b <= h * 0.09 or x >= w * 0.92 or r <= w * 0.08
     return edge and bool(re.search(r"拷[贝貝]漫[画畫]|copy\s*manga|www[.．]|https?://", text, re.I))
 

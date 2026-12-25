@@ -143,12 +143,65 @@ def note_mask(original, box):
             continue
         keep[i] = True
     ink = keep[labels]
+    core = labels[6:-6, 6:-6]
+    if keep[core].sum() < 0.72 * np.count_nonzero(core):
+        return None
     if not 0.035 <= ink.sum() / (w * h) <= 0.43:
         return None
     surrounding = (labels > 0) & ~ink
     mask = cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8))
     mask[surrounding] = 0
     return Image.fromarray(255 * mask[6:-6, 6:-6])
+
+
+def isolated_note(original, box, support):
+    """Recover ink on plain paper without erasing an adjacent border or illustration."""
+    import cv2
+    import numpy as np
+
+    x, y, r, b = box
+    w, h = r - x, b - y
+    pad = 14
+    if min(w, h) < 24 or max(w, h) > 640 or min(x, y, original.width - r, original.height - b) < pad:
+        return None
+    with original.crop((x - pad, y - pad, r + pad, b + pad)) as tile:
+        if tile.getextrema()[3][0] < 255:
+            return None
+        gray = np.asarray(tile.convert("L"))
+    if np.mean(gray[pad:-pad, pad:-pad] >= 245) < 0.70:
+        return None
+    scope = np.pad(np.asarray(support) > 0, pad)
+    ink = gray < 155
+    labels, owned, covered = ink_components(ink.astype(np.uint8), scope)
+    if len(owned) > 1024:
+        return None
+    # A small dakuten can straddle the detector mask. Never connect it to a ruling.
+    sizes = np.bincount(labels.ravel())
+    owned |= (sizes < 70) & (covered >= 0.4 * sizes)
+    owned[0] = False
+    owned[labels[[0, -1], :]] = False
+    owned[labels[:, [0, -1]]] = False
+    selected = owned[labels]
+    if not 0.04 <= selected.sum() / (w * h) <= 0.32 or np.count_nonzero(ink & scope & ~selected) > 6:
+        return None
+    kernel = np.ones((3, 3), np.uint8)
+    stroke = cv2.dilate(selected.astype(np.uint8), kernel, iterations=2)
+    guard = cv2.dilate((ink & ~selected).astype(np.uint8), kernel)
+    if np.any(selected & guard):
+        return None
+    # Keep the antialiasing margin off neighboring artwork.
+    stroke[guard > 0] = 0
+    ring = (cv2.dilate(stroke, kernel) > 0) & (stroke == 0)
+    paper = ring & (guard == 0)
+    if paper.sum() < max(32, ring.sum() * 0.90) or np.mean(gray[paper] >= 247) < 0.99:
+        return None
+    a, t, width, height = cv2.boundingRect(stroke)
+    if min(a, t, stroke.shape[1] - a - width, stroke.shape[0] - t - height) < 2:
+        return None
+    left, top = min(pad, a), min(pad, t)
+    right, bottom = max(w + pad, a + width), max(h + pad, t + height)
+    bounds = x - pad + left, y - pad + top, x - pad + right, y - pad + bottom
+    return bounds, Image.fromarray(stroke[top:bottom, left:right] * 255)
 
 
 def _column_strokes(raw, support):
@@ -169,13 +222,17 @@ def _column_strokes(raw, support):
     return Image.fromarray(np.where(owned[labels], np.uint8(255), np.asarray(support)))
 
 
-def plan(tile, original, box, detected=None, *, support=None, offset=DEFAULT_OFFSET, note=False):
+def plan(
+    tile, original, box, detected=None, *, support=None, offset=DEFAULT_OFFSET, note=False, safe_note=False
+):
     from .traditional import _ink_style, _screen_tone
 
     if note and support is None:
         isolated = note_mask(original, box)
         if isolated is not None:
             return Removal(0, min(tile.size), isolated, None, "blocks")
+        if safe_note:
+            raise DomainError("BACKGROUND_COMPLEX", "Cannot separate recovered lettering from artwork")
     ink, em, solid, paper, raw = _ink_style(tile)
     if support is not None:
         if solid and tile.height >= 6 * tile.width and offset >= DEFAULT_OFFSET:

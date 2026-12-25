@@ -47,7 +47,9 @@ _backgrounds = OrderedDict()
 
 
 def _geometry(items, dims):
-    return tuple((i.item_id, i.approx_bbox, keep(i, dims), i.tone == "手写") for i in items)
+    from .scene_detection import candidate
+
+    return tuple((i.item_id, i.approx_bbox, keep(i, dims), i.tone == "手写", candidate(i)) for i in items)
 
 
 def _paper(project, page, items, auto_repair=False):
@@ -70,12 +72,12 @@ def _paper(project, page, items, auto_repair=False):
             ),
             None,
         )
-    versions = tuple(str(_model(k)) for k in (HIGHRES, "ctd", "bubble-seg", "lama"))
+    versions = tuple(str(_model(k) or "") for k in (HIGHRES, "ctd", "bubble-seg", "lama"))
     editable = [
-        (it.item_id, it.locked, bool(it.layout), it.block_type, it.source_text if auto_repair else None)
+        (it.locked, bool(it.layout), it.block_type, it.source_text) if auto_repair or versions[0] else None
         for it in items
     ]
-    key = digest([page.source.id, geometry, versions, plate_id, editable])
+    key = digest([page.source.id, geometry, versions, plate_id, auto_repair, editable])
     checks = PageChecks(dims, True, lambda: None) if auto_repair else None
     with _lock:
         cache_key = (project.root, key)

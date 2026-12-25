@@ -198,7 +198,9 @@ def detect(image, checkpoint=None):
                 outputs = vision_models._infer(path, lambda inputs: _prepare(tile, inputs))
                 _decode(outputs, tile, part, kept)
                 del outputs
-        result = tuple(_list_margin(image, it, kept) for it in kept)
+        from .region_review import complete_punctuation
+
+        result = tuple(complete_punctuation(image, _list_margin(image, it, kept), kept) for it in kept)
         if sum(_area(it.bounds) for it in result if it.mask) > MAX_PAGE_PIXELS:
             raise DomainError("OCR_LIMIT", "Too many layout regions", 422)
         _recent = (key, result) if key else None

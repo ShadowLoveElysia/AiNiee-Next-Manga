@@ -1,12 +1,13 @@
 """Working-resolution ink removal and independent lettering layers, shared by preview and save."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from PIL import Image, ImageChops
-from . import highres, repair
+from . import highres, repair, scene_lettering
 from .autocheck import PageChecks
 from .errors import DomainError
-from .layout import fit, measure_source, plan_areas, trim_art
-from .lettering_style import dialogue_weights, outline_mask, outline_width
+from .layout import _inscribed, fit, measure_source, plan_areas, trim_art
+from .lettering_style import dialogue_weights, handwritten_source, outline_mask, outline_width
 from .typesetting import SourceTypography
 from .margins import keep, protect
 from .models import LetteringOptions
@@ -22,10 +23,82 @@ class Paper:
     lettering: LetteringOptions = field(default_factory=LetteringOptions)
     outside: set[str] = field(default_factory=set)
     insets: dict = field(default_factory=dict)
+    scenes: dict[str, scene_lettering.Row] = field(default_factory=dict)
+    scene_rules: dict = field(default_factory=dict)
+
+
+def _note_area(clean, box):
+    import numpy as np
+
+    with clean.crop(box) as region:
+        mask = np.full((region.height, region.width), 255, np.uint8)
+        area = _inscribed(mask, (region.width // 2, region.height // 2), box, region)
+        return area[0] if area else None
+
+
+def _include_corner(original, item, support, checks, instances, checkpoint):
+    x, y, r, _ = item.approx_bbox
+    if (
+        support is not None
+        and checks
+        and checks.enabled
+        and not item.layout
+        and not item.locked
+        and any("ぁ" <= c <= "ん" for c in item.source_text)
+    ):
+        from .source_review import corner_for_item
+
+        corner = corner_for_item(original, item, instances, checkpoint)
+        if corner:
+            letter, (a, t, c, d) = corner
+            if item.source_text.startswith(letter) and r == c + 2:
+                with original.crop((a, t, c, d)) as glyph:
+                    support.paste(glyph.convert("L").point(lambda v: 255 if v < 140 else 0), (a - x, t - y))
+                checks.repairs[item.item_id].append("corner")
+            else:
+                checks.issues[item.item_id].append("residual_ink")
+
+
+def _recover_note(original, clean, item, support, source, checks, reuse):
+    """Only recover isolated strokes when normal paper analysis rejected the crop."""
+    if (
+        support is None
+        or item.locked
+        or item.layout
+        or item.block_type != "dialogue"
+        or not (reuse or (checks and checks.enabled))
+        or not handwritten_source(item, source)
+    ):
+        return None
+    box = item.approx_bbox
+    isolated = repair.isolated_note(original, box, support)
+    if not isolated:
+        return None
+    bounds, mask = isolated
+    with mask:
+        if bounds != box:
+            return None
+        if not reuse:
+            clean.paste("white", box, mask)
+            checks.allowed.paste(255, box, mask)
+    return _note_area(clean, box)
+
+
+def _saved_style(tile, original, item, support):
+    from .traditional import _ink_style
+
+    if item.tone == "手写" and support is None:
+        mask = repair.note_mask(original, item.approx_bbox)
+        if mask is not None:
+            mask.close()
+            return 0, min(tile.size), True
+    ink, em, solid, _, raw = _ink_style(tile)
+    raw.close()
+    return ink, em, not solid
 
 
 def prepare(original, items, checkpoint, *, plate=None, checks=None):
-    from .traditional import _ink_style, _repair
+    from .traditional import _repair
 
     active = [item for item in items if not keep(item, original.size)]
     instances = highres.detect(original, checkpoint) if active else None
@@ -35,6 +108,10 @@ def prepare(original, items, checkpoint, *, plate=None, checks=None):
     sources = {}
     notes = set()
     supported = set()
+    candidates = scene_lettering.detect(original, active, checkpoint, instances)
+    scenes = {}
+    scene_rules = {}
+    handwriting = {}
     area = 0
     for item in active:
         checkpoint()
@@ -46,74 +123,73 @@ def prepare(original, items, checkpoint, *, plate=None, checks=None):
             or area > original.width * original.height * 2
         ):
             raise DomainError("TEXT_OVERFLOW", "Adjust text regions", details={"item_id": item.item_id})
+        row = candidates.get(item.item_id)
+        if row:
+            scene = scene_lettering.cleanup(original, item.approx_bbox, row, checkpoint)
+            if scene:
+                ink, mask, patch, rules = scene
+                scene_rules[item.item_id] = rules
+                with patch, mask:
+                    if plate is None:
+                        clean.paste(patch, (x, y), mask)
+                        if checks:
+                            checks.allowed.paste(255, item.approx_bbox, mask)
+                scenes[item.item_id] = row
+                styles[item.item_id] = (ink, row.height, True, "horizontal")
+                continue
         support = highres.support(instances, item.approx_bbox)
         if support is not None:
             supported.add(item.item_id)
-        if (
-            support is not None
-            and checks
-            and checks.enabled
-            and not item.layout
-            and not item.locked
-            and any("ぁ" <= c <= "ん" for c in item.source_text)
-        ):
-            from .source_review import corner_for_item
-
-            corner = corner_for_item(original, item, instances, checkpoint)
-            if corner:
-                letter, (a, t, c, d) = corner
-                if item.source_text.startswith(letter) and r == c + 2:
-                    with original.crop((a, t, c, d)) as glyph:
-                        support.paste(
-                            glyph.convert("L").point(lambda v: 255 if v < 140 else 0), (a - x, t - y)
-                        )
-                    checks.repairs[item.item_id].append("corner")
-                else:
-                    checks.issues[item.item_id].append("residual_ink")
         if item.tone == "手写" and support is None:
             notes.add(item.item_id)
-        with original.crop(item.approx_bbox) as tile:
-            orientation, source = measure_source(tile, support)
+        with original.crop(item.approx_bbox) as tile, support if support is not None else nullcontext():
+            _include_corner(original, item, support, checks, instances, checkpoint)
+            orientation, source = measure_source(
+                tile, support, annotation=item.block_type == "narration" and item.source_text.count("\n") >= 2
+            )
             if source:
                 sources[item.item_id] = source
-            if plate is None:
-                ink, em, textured, mask = _repair(
-                    tile,
-                    original,
-                    item.approx_bbox,
-                    detected,
-                    support=support,
-                    checkpoint=checkpoint,
-                    panel=highres.panel_for(instances, item.approx_bbox),
-                    checks=checks,
-                    item=item,
-                )
-                clean.paste(tile, (x, y), mask)
-                if checks:
-                    checks.allowed.paste(255, item.approx_bbox, mask)
-            elif (
-                item.tone == "手写"
-                and support is None
-                and repair.note_mask(original, item.approx_bbox) is not None
-            ):
-                ink, em, textured = 0, min(tile.size), True
-            else:
-                ink, em, solid, _, _ = _ink_style(tile)
-                textured = not solid
+            try:
+                if plate is None:
+                    ink, em, textured, mask = _repair(
+                        tile,
+                        original,
+                        item.approx_bbox,
+                        detected,
+                        support=support,
+                        checkpoint=checkpoint,
+                        panel=highres.panel_for(instances, item.approx_bbox),
+                        checks=checks,
+                        item=item,
+                    )
+                    with mask:
+                        clean.paste(tile, (x, y), mask)
+                        if checks:
+                            checks.allowed.paste(255, item.approx_bbox, mask)
+                else:
+                    ink, em, textured = _saved_style(tile, original, item, support)
+            except DomainError as exc:
+                if exc.code != "BACKGROUND_COMPLEX":
+                    raise
+                room = _recover_note(original, clean, item, support, source, checks, plate is not None)
+                if not room:
+                    raise
+                handwriting[item.item_id] = room
+                ink, em, textured = 0, min(tile.size), False
             if item.item_id in notes:
                 orientation = "vertical" if b - y > r - x else "horizontal"
                 em = min(em or min(tile.size), round(min(tile.size) * 0.72))
             styles[item.item_id] = (ink, em, textured, orientation)
     protect(original, clean, items)
     # A small note touching the rim must not split the main dialogue's safe area.
-    inside = [it for it in active if it.item_id not in notes]
+    inside = [it for it in active if it.item_id not in notes and it.item_id not in scenes]
     outside = set(notes)
     areas = (
         plan_areas(clean, original, inside, checkpoint, instances=instances, outside=outside)
         if inside
         else {}
     )
-    insets = {}
+    insets = {key: bounds for key, bounds in handwriting.items() if key not in areas}
     if instances:
         for it in active:
             key = it.item_id
@@ -131,7 +207,17 @@ def prepare(original, items, checkpoint, *, plate=None, checks=None):
                     insets[key] = inset
                     if checks:
                         checks.repairs[key].append("art_inset")
-    return Paper(clean, styles, areas, sources, checks, outside=outside, insets=insets)
+    return Paper(
+        clean,
+        styles,
+        areas,
+        sources,
+        checks,
+        outside=outside,
+        insets=insets,
+        scenes=scenes,
+        scene_rules=scene_rules,
+    )
 
 
 def _line_boxes(alpha, x, y, stroke):
@@ -227,6 +313,19 @@ def _check_placement(bounds, alpha, record, textured, region, occupied, *, strok
     return mask
 
 
+def _crosses_line_art(clean, bounds, mask):
+    import cv2
+    import numpy as np
+
+    glyphs = np.asarray(mask) >= 128
+    with clean.crop(bounds) as tile:
+        ink = np.asarray(tile.convert("L")) < 125
+    if not ink.any():
+        return False
+    near = cv2.dilate(ink.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    return np.count_nonzero(glyphs & near) > max(12, 0.04 * glyphs.sum())
+
+
 def lettering_layers(paper, items, direction, checkpoint, *, language=""):
     eligible = _dialogues(paper, items)
     if paper.lettering.font == "auto":
@@ -246,12 +345,37 @@ def lettering_layers(paper, items, direction, checkpoint, *, language=""):
         region = paper.areas.get(key)
 
         def place(probe, writing):
-            bounds, alpha, record = _fit_item(paper, probe, writing, language, limits.get(key))
+            scene = paper.scenes.get(key)
+            projected = (
+                scene_lettering.project(paper, probe, scene, language)
+                if scene and writing in ("auto", "horizontal") and not probe.layout
+                else None
+            )
+            bounds, alpha, record = projected or _fit_item(paper, probe, writing, language, limits.get(key))
             try:
-                stroke = int(textured)
+                needs_outline = textured and projected is None
+                stroke = int(needs_outline)
                 if key in paper.outside and not region and alpha.info.get("auto_dialogue"):
                     stroke = outline_width(paper.clean, bounds, alpha, color, stroke)
-                mask = _check_placement(bounds, alpha, record, textured, region, occupied, stroke=stroke)
+                mask = _check_placement(bounds, alpha, record, needs_outline, region, occupied, stroke=stroke)
+                if scene is not None and bounds == probe.approx_bbox:
+                    import numpy as np
+
+                    if np.any((np.asarray(mask) > 0) & paper.scene_rules[key]):
+                        if mask is not alpha:
+                            mask.close()
+                        raise DomainError("BACKGROUND_COMPLEX", "Lettering crosses a panel rule")
+                if (
+                    not region
+                    and projected is None
+                    and color == 0
+                    and not (probe.locked or probe.layout)
+                    and (probe.tone == "手写" or handwritten_source(probe, paper.sources.get(key)))
+                    and _crosses_line_art(paper.clean, bounds, mask)
+                ):
+                    if mask is not alpha:
+                        mask.close()
+                    raise DomainError("BACKGROUND_COMPLEX", "Lettering crosses line art")
             except DomainError:
                 alpha.close()
                 raise

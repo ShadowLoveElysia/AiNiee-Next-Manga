@@ -33,7 +33,7 @@ _BOLD_FACES = {
 
 @dataclass(frozen=True, slots=True)
 class SourceTypography:
-    size: int
+    size: int | None
     bold: bool
     column_gap: float
     handwritten: bool = False

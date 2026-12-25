@@ -4,10 +4,11 @@ import os
 import re
 from collections.abc import Callable
 from functools import lru_cache
+from hashlib import sha256
 from importlib.util import find_spec
 from math import ceil, floor
 from pathlib import Path
-from threading import Lock
+from threading import Lock, local
 
 from PIL import Image
 
@@ -18,6 +19,7 @@ from .planning import VisionPage
 from .strips import iter_strips, plan_strips
 
 _LOCK = Lock()
+_recent = local()
 
 
 def available() -> bool:
@@ -159,7 +161,16 @@ def _reading_order(items, language):
     band = []
     boundary = -1
     for box, text in sorted(items, key=lambda row: row[0][1]):
-        if box[1] >= boundary:
+        # Tilted rows can overlap vertically. A second wide line directly
+        # under the first still reads top-to-bottom in either language.
+        x, y, r, b = box
+        stacked = r - x >= 1.65 * (b - y) and any(
+            c - a >= 1.65 * (d - t)
+            and y - t >= 0.25 * min(d - t, b - y)
+            and min(c, r) - max(x, a) >= 0.65 * min(c - a, r - x)
+            for (a, t, c, d), _ in band
+        )
+        if y >= boundary or stacked:
             ordered.extend(sorted(band, key=lambda row: row[0][0], reverse=rtl))
             band = []
             boundary = box[1] + max(1, min(box[3] - box[1], box[2] - box[0]) // 2)
@@ -168,11 +179,18 @@ def _reading_order(items, language):
     return ordered
 
 
-def _lettering_area(image, box):
+def _lettering_area(image, box, neighbors=()):
     """Allow new vertical detections to use adjacent empty paper, never an outline or another glyph."""
     x, y, r, b = box
     w, h = r - x, b - y
     extra = min(80, w, max(0, (int(h * 0.72) - w) // 2), x, image.width - r)
+    # Leave half of the gap for the neighboring column, which can expand too.
+    for a, t, c, d in neighbors:
+        if y < d and b > t:
+            if c <= x:
+                extra = min(extra, (x - c) // 2)
+            elif r <= a:
+                extra = min(extra, (a - r) // 2)
     if extra < 4:
         return box
     with image.crop((x - extra, y, r + extra, b)) as band:
@@ -236,9 +254,8 @@ def _adjacent_punctuation(image, box):
     return x, y - continuation(True), r, b + continuation(False)
 
 
-def _regions(
+def _detected_lines(
     image: Image.Image,
-    language: str,
     checkpoint: Callable[[], None] | None = None,
     *,
     regions_only: bool,
@@ -248,6 +265,15 @@ def _regions(
         raise DomainError("OCR_MISSING", "Install RapidOCR for automatic recognition", 422)
     import numpy as np
 
+    # Reuse geometry within a worker across layout inspection, OCR and rendering.
+    # Cache neither pixels nor recognized text. Skip small crops and oversized pages.
+    key = None
+    if regions_only and not detect_blocks and 250_000 <= image.width * image.height <= 16_000_000:
+        key = image.mode, image.size, sha256(image.tobytes()).digest()
+        if key == getattr(_recent, "key", None):
+            if checkpoint:
+                checkpoint()
+            return _recent.lines
     lines = []
     strips = plan_strips(image, max_height=2048, overlap=128)
     for part, tile in zip(strips, iter_strips(image, strips), strict=True):
@@ -290,10 +316,32 @@ def _regions(
             if len(lines) >= 1000:
                 raise DomainError("OCR_LIMIT", "Too many text regions", 422)
             box = (left, top, right, bottom)
-            lines.append((box, text))
+            quad = tuple((float(px * sx), float(part.top + py * sy)) for px, py in polygon)
+            lines.append((box, text, quad))
             if len(text) > 16384:
                 raise DomainError("OCR_LIMIT", "Too many regions or characters on this page", 422)
-    return _reading_order(_vertical_groups(lines), language)
+    if key:
+        _recent.lines = tuple(lines)
+        _recent.key = key
+    return lines
+
+
+def line_quads(image: Image.Image, checkpoint: Callable[[], None] | None = None):
+    """Keep the four detector corners in page coordinates before grouping columns."""
+    rows = _detected_lines(image, checkpoint, regions_only=True)
+    return [quad for _, _, quad in rows if len(quad) == 4]
+
+
+def _regions(
+    image: Image.Image,
+    language: str,
+    checkpoint: Callable[[], None] | None = None,
+    *,
+    regions_only: bool,
+    detect_blocks: bool = False,
+):
+    rows = _detected_lines(image, checkpoint, regions_only=regions_only, detect_blocks=detect_blocks)
+    return _reading_order(_vertical_groups((box, text) for box, text, _ in rows), language)
 
 
 def _read_rows(image, rows, read_crop, checkpoint):
@@ -326,14 +374,20 @@ def recognize(
     edge: bool = False,
     review: bool = False,
 ) -> VisionPage:
-    from . import source_review
+    from . import region_review, source_review
 
     items = []
     instances = None
+    scene_text = {}
     if detect_blocks and read_crop is not None:
         from . import highres, information
 
         instances = information.inspect(image, language, checkpoint, edge=edge)
+        if instances is not None and for_layout:
+            from .scene_detection import recover
+
+            instances = region_review.separate_stacks(image, instances, checkpoint)
+            instances, scene_text = recover(image, language, instances, checkpoint, read_crop)
     if instances is None:
         blocks = _regions(
             image, language, checkpoint, regions_only=read_crop is not None, detect_blocks=detect_blocks
@@ -344,11 +398,15 @@ def recognize(
         region_map = {it.bounds: it for it in instances if it.role == "text"}
         if len(blocks) > 1000:
             raise DomainError("OCR_LIMIT", "Too many text regions", 422)
+    observed_regions = {}
+    protected_effects = set()
     for box, text in blocks:
+        text = scene_text.get(box, text)
         mark = peripheral(box, image.size, text) or _margin_label(image, box, text)
         region = region_map.get(box)
-        lines = region.lines if region else ()
-        if for_layout and not mark and not lines:
+        effect = region_review.effect_overlap(region, instances) if for_layout else None
+        lines = region.lines if region and not effect else ()
+        if for_layout and not mark and not lines and not effect and box not in scene_text:
             box = _adjacent_punctuation(image, box)
         if lines and not mark:
             text = _read_rows(image, lines, read_crop, checkpoint)
@@ -362,9 +420,12 @@ def recognize(
             crop_box = box
             if detect_blocks:
                 # Only local recognition gets context pixels. Cloud crops retain the exact authorized box.
-                x, y, r, b = box
-                crop_box = max(0, x - 6), max(0, y - 6), min(image.width, r + 6), min(image.height, b + 6)
-                if review and for_layout:
+                if for_layout:
+                    crop_box = effect[1] if effect else region_review.context_box(image, box, instances)
+                else:
+                    x, y, r, b = box
+                    crop_box = max(0, x - 6), max(0, y - 6), min(image.width, r + 6), min(image.height, b + 6)
+                if review and for_layout and not effect:
                     body = source_review.ruby_body(image, box, language)
                     if body != box:
                         crop_box = body
@@ -378,7 +439,9 @@ def recognize(
                 else:
                     text = read_crop(cropped).strip()
         if not text:
-            continue
+            if not effect:
+                continue
+            text = "画面字重叠" if effect[0] == "other" else "拟声词"
         if len(text) > 16384:
             raise DomainError("OCR_LIMIT", "Text block too long", 422)
         heading = detect_blocks and for_layout and mark and _heading(image, box, text)
@@ -387,16 +450,51 @@ def recognize(
         credit = for_layout and _credits(image, box, text)
         artwork = review and for_layout and not mark and source_review.protected_art(image, region, text)
         mark = mark or credit or artwork or peripheral(box, image.size, text)
-        if for_layout and not mark and not lines:
-            box = _lettering_area(image, box)
+        kind = "narration" if lines or heading else "dialogue"
+        tone = "标题" if heading else "署名" if credit else "图案字" if artwork else ""
+        if effect and effect[0] == "other":
+            protected_effects.add(region_review.effect_remainder(box, effect[1], instances))
+            box = effect[1]
+            kind, tone, mark = "other", "画面字重叠", True
+        elif effect and text == "拟声词":
+            kind, tone, mark = "sfx", "拟声词", True
+        elif for_layout and language.casefold() in source_review._JAPANESE and not mark:
+            if region_review.impact(text, box, instances, corroborated=bool(effect)):
+                kind, tone, mark = "sfx", "拟声词", True
+        if region and not mark:
+            observed_regions[box] = region
         items.append(
             Observation(
                 reading_order=len(items) + 1,
                 approx_bbox=box,
                 source_text=text,
                 is_mark=mark,
-                block_type="narration" if lines or heading else "dialogue",
-                tone="标题" if heading else "署名" if credit else "图案字" if artwork else "",
+                block_type=kind,
+                tone=tone,
             )
         )
+    for box in sorted(protected_effects):
+        if not any(item.is_mark and item.approx_bbox == box for item in items):
+            items.append(
+                Observation(
+                    reading_order=len(items) + 1,
+                    approx_bbox=box,
+                    source_text="拟声词",
+                    is_mark=True,
+                    block_type="sfx",
+                    tone="拟声词",
+                )
+            )
+    if for_layout:
+        items = region_review.deduplicate(items, observed_regions)
+        for i, item in enumerate(items):
+            box = item.approx_bbox
+            region = observed_regions.get(box)
+            if item.is_mark or box in scene_text or region and region.lines:
+                continue
+            expanded = _lettering_area(image, box, region_map)
+            if expanded != box:
+                items[i] = item.model_copy(update={"approx_bbox": expanded})
+        if region_map:
+            items = region_review.extend_notes(image, items, instances, checkpoint)
     return VisionPage(has_text=bool(items), items=items)

@@ -1,0 +1,278 @@
+"""Match line polygons and recover tilted text from a single local page."""
+
+from dataclasses import dataclass, replace
+from math import atan2, degrees, hypot
+from statistics import median
+
+from . import highres, local_ocr
+from .autocheck import OCR_ERRORS
+from .errors import DomainError
+from .information import _contains_center
+from .quality import _area, _intersection
+
+
+@dataclass(frozen=True, slots=True)
+class Row:
+    corners: tuple
+    width: int
+    height: int
+    angle: float
+    skew: float = 0.0
+    aligned: bool = False
+    size: int | None = None
+
+
+def candidate(item):
+    return (
+        not item.locked
+        and not item.layout
+        and not item.is_mark
+        and not item.keep_original
+        and item.block_type in ("dialogue", "narration")
+        and not item.tone
+        and _line_box(item.approx_bbox)
+    )
+
+
+def _line_box(box):
+    x, y, r, b = box
+    return 80 <= r - x <= 1600 and 15 <= b - y <= 560 and r - x >= 1.65 * (b - y) and _area(box) <= 350_000
+
+
+def _match(box, quads):
+    import cv2
+    import numpy as np
+
+    for quad in quads:
+        if len(quad) != 4:
+            continue
+        xs, ys = zip(*quad, strict=True)
+        rect = min(xs), min(ys), max(xs), max(ys)
+        overlap = _intersection(box, rect)
+        if not overlap or _area(overlap) < 0.84 * max(_area(box), _area(rect)):
+            continue
+        corners = np.float32(quad)
+        if not np.isfinite(corners).all() or not cv2.isContourConvex(corners):
+            continue
+        if min(xs) < box[0] - 1 or min(ys) < box[1] - 1 or max(xs) > box[2] + 1 or max(ys) > box[3] + 1:
+            continue
+        a, b, c, d = corners
+        dx, dy = (b - a + c - d) / 2
+        width = round(hypot(dx, dy))
+        height = round((hypot(*(d - a)) + hypot(*(c - b))) / 2)
+        angle = degrees(atan2(dy, dx))
+        if 15 <= height <= 180 and width >= 3.2 * height and abs(angle) <= 38:
+            return Row(tuple(quad), width, height, angle)
+    return None
+
+
+def _align(row, rows):
+    """Estimate character slant from the displacement of neighbouring line starts."""
+    import numpy as np
+
+    quad = np.float32(row.corners)
+    axis = (quad[1] - quad[0]) / np.linalg.norm(quad[1] - quad[0])
+    slopes = []
+    heights = [row.height]
+    for other in rows:
+        if other is row or abs(other.angle - row.angle) > 3:
+            continue
+        if not 0.7 <= other.height / row.height <= 1.4:
+            continue
+        v = np.float32(other.corners[0]) - quad[0]
+        down = float(v @ (-axis[1], axis[0]))
+        if 0.75 * row.height <= abs(down) <= 5 * row.height:
+            slope = float(v @ axis) / down
+            if abs(slope) <= 0.42:
+                slopes.append(slope)
+                heights.append(other.height)
+    if len(slopes) >= 2 and max(slopes) - min(slopes) < 0.19:
+        return replace(row, skew=median(slopes), aligned=True, size=round(median(heights)))
+    return row
+
+
+def detect(image, active, checkpoint, instances=None):
+    bubbles = [r for r in instances or () if r.role in ("bubble", "sfx")]
+    candidates = [
+        it for it in active if candidate(it) and not any(_contains_center(b, it.approx_bbox) for b in bubbles)
+    ]
+    if not candidates or len(candidates) > 100 or not local_ocr.available():
+        return {}
+    try:
+        quads = local_ocr.line_quads(image, checkpoint=checkpoint)
+    except DomainError as exc:
+        if exc.code in OCR_ERRORS:
+            return {}
+        raise
+    rows = {}
+    for item in candidates:
+        checkpoint()
+        row = _match(item.approx_bbox, quads)
+        if row:
+            rows[item.item_id] = row
+    return _plan(rows)
+
+
+def _plan(rows):
+    aligned = {key: _align(row, rows.values()) for key, row in rows.items()}
+    for key, row in aligned.items():
+        if row.aligned:
+            continue
+        # A separated header may share a plane with the rows below it.
+        nearby = [
+            other
+            for other in aligned.values()
+            if other.aligned
+            and abs(other.angle - row.angle) < 2
+            and 0.7 < row.height / other.height < 1.35
+            and abs(other.corners[0][0] - row.corners[0][0]) < row.width * 0.55
+            and abs(other.corners[0][1] - row.corners[0][1]) < row.height * 16
+        ]
+        if len(nearby) >= 2:
+            aligned[key] = replace(row, skew=median(s.skew for s in nearby))
+    return {key: r for key, r in aligned.items() if abs(r.angle) >= 2.5 or abs(r.skew) >= 0.06}
+
+
+def _read_line(image, box, row, language, read_crop):
+    import cv2
+    import numpy as np
+    from PIL import Image, ImageOps
+    from .bridge.translator import _chinese
+
+    quad = np.float32(row.corners) - np.float32(box[:2])
+    w, h = row.width, row.height
+    rect = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
+    matrix = cv2.getPerspectiveTransform(quad, rect)
+    with image.crop(box) as crop:
+        pixels = cv2.warpPerspective(
+            np.asarray(crop.convert("RGB")),
+            matrix,
+            (w, h),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REPLICATE,
+        )
+    with Image.fromarray(pixels) as flat:
+        if _chinese(language):
+            text, score = local_ocr.read_token(flat)
+            if score >= 0.90:
+                return text
+        rim = np.concatenate((pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1]))
+        color = tuple(map(int, np.median(rim, axis=0)))
+        with ImageOps.expand(flat, max(2, min(6, h // 10)), fill=color) as padded:
+            return read_crop(padded).strip()
+
+
+def _stack_rows(image, instances, checkpoint):
+    # Only add text in a single panel. Disallow balloons, sound effects, lists
+    # with bullets and any stack not supported by multiple parallel baselines.
+    protected = [it for it in instances if it.role in ("bubble", "sfx") or it.bullets]
+    groups = {}
+    for box, _, quad in local_ocr._detected_lines(image, checkpoint, regions_only=True):
+        if not _line_box(box) or any(_contains_center(it, box) for it in protected):
+            continue
+        panel = highres.panel_for(instances, box)
+        if panel is None:
+            continue
+        row = _match(box, [quad])
+        if row:
+            groups.setdefault(panel, {})[box] = row
+    for rows in groups.values():
+        if not 2 <= len(rows) <= 32:
+            continue
+        plan = _plan(rows)
+        if sum(row.aligned for row in plan.values()) < 3:
+            yield from _paired_rows(plan, instances)
+            continue
+        # Keep isolated labels only if they share the group's slant.
+        group = {box: row for box, row in plan.items() if row.aligned or row.skew}
+        if 3 <= len(group) <= 16:
+            yield group
+
+
+def _paired_rows(plan, instances):
+    # A weak detection can cover only the right ends of two oblique lines.
+    # Require matching angles and a common owner before expanding either.
+    for text in instances:
+        if text.role != "text" or text.bullets or text.lines or (text.score or 1.0) > 0.65:
+            continue
+        group = {
+            box: row
+            for box, row in plan.items()
+            if abs(row.angle) >= 5 and highres._overlap(text.bounds, box) > 0.30 * _area(box)
+        }
+        if len(group) != 2:
+            continue
+        first, second = sorted(group.values(), key=lambda row: row.corners[0][1])
+        gap = second.corners[0][1] - first.corners[0][1]
+        if (
+            abs(first.angle - second.angle) < 4
+            and 0.7 <= first.height / second.height <= 1.4
+            and 0.70 * first.height <= gap <= 1.7 * first.height
+            and 0.70 <= first.width / second.width <= 1.4
+            and abs(first.corners[0][0] - second.corners[0][0]) <= first.height
+        ):
+            yield group
+
+
+def _owners(group, instances):
+    replaced = set()
+    for region in instances:
+        if region.role == "panel":
+            continue
+        hits = [box for box in group if highres._overlap(box, region.bounds)]
+        if not hits:
+            continue
+        if region.role == "bubble" and not any(_contains_center(region, box) for box in hits):
+            continue
+        if region.role != "text" or region.bullets:
+            return None
+        x, y, r, b = zip(*hits, strict=True)
+        enclosing = min(x), min(y), max(r), max(b)
+        if len(group) == len(hits) == 2:
+            if highres._overlap(region.bounds, enclosing) < 0.90 * _area(region.bounds):
+                return None
+            if _area(enclosing) > 2.75 * _area(region.bounds):
+                return None
+        else:
+            if highres._overlap(region.bounds, enclosing) < 0.80 * max(
+                _area(region.bounds), _area(enclosing)
+            ):
+                return None
+            if any(highres._overlap(region.bounds, box) < 0.70 * _area(box) for box in hits):
+                return None
+        replaced.add(region.bounds)
+    return replaced
+
+
+def recover(image, language, instances, checkpoint, read_crop):
+    from .margins import peripheral
+
+    if not local_ocr.available() or not any(it.role == "panel" for it in instances):
+        return instances, {}
+    readings = {}
+    remaining = 32
+    try:
+        for group in _stack_rows(image, instances, checkpoint):
+            replaced = _owners(group, instances)
+            if replaced is None or remaining < len(group) or any(box in readings for box in group):
+                continue
+            remaining -= len(group)
+            proposals = {}
+            for box, row in group.items():
+                if checkpoint:
+                    checkpoint()
+                text = _read_line(image, box, row, language, read_crop)
+                if not 2 <= len(text) <= 80 or sum(c.isalnum() for c in text) < 2:
+                    break
+                if peripheral(box, image.size, text) or local_ocr._margin_label(image, box, text):
+                    break
+                proposals[box] = text
+            else:
+                # Replace only complete groups; a failed line must never discard its siblings.
+                instances = tuple(it for it in instances if it.role != "text" or it.bounds not in replaced)
+                instances += tuple(highres.Instance("text", box, None, None) for box in proposals)
+                readings.update(proposals)
+    except DomainError as exc:
+        if exc.code not in OCR_ERRORS:
+            raise
+    return instances, readings

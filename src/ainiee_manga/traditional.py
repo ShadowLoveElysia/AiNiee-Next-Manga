@@ -89,7 +89,13 @@ def _repair(
 ):
     try:
         removal = repair.plan(
-            tile, original, box, detected, support=support, note=bool(item and item.tone == "手写")
+            tile,
+            original,
+            box,
+            detected,
+            support=support,
+            note=bool(item and item.tone == "手写"),
+            safe_note=bool(checks and checks.enabled and item and not item.locked and not item.layout),
         )
     except DomainError as exc:
         if item:
@@ -175,9 +181,13 @@ def _group_observations(observed, printed):
             raise DomainError("OCR_LIMIT", "Too much text in one region")
         items.append(
             Observation(
-                reading_order=len(items) + 1, approx_bbox=(min(x), min(y), max(r), max(b)), source_text=text
+                reading_order=min(line.reading_order for line in lines),
+                approx_bbox=(min(x), min(y), max(r), max(b)),
+                source_text=text,
             )
         )
+    # Keep the original order across wrapped lines and unrelated readback detections.
+    items.sort(key=lambda item: item.reading_order)
     return VisionPage(has_text=bool(items), items=items)
 
 
