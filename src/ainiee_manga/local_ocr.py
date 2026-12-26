@@ -20,6 +20,8 @@ from .strips import iter_strips, plan_strips
 
 _LOCK = Lock()
 _recent = local()
+V6_REVIEW_TONE = "补检待复核"
+V6_VISION_REVIEW_TONE = "视觉补录待复核"
 
 
 def available() -> bool:
@@ -363,6 +365,97 @@ def _read_rows(image, rows, read_crop, checkpoint):
     return "\n".join(lines)
 
 
+def _usable_crop_text(text):
+    return len(text) <= 160 and any(char.isalnum() for char in text)
+
+
+def _review_text(image, box, read):
+    if read is None or box == (0, 0, image.width, image.height):
+        return ""
+    with image.crop(box) as crop:
+        if crop.width * crop.height > min(350_000, image.width * image.height // 3):
+            return ""
+        text = read(crop).strip()
+    return text if _usable_crop_text(text) else ""
+
+
+def _v6_review_items(image, items, regions, read_crop, checkpoint, review_crop=None):
+    """Keep model-only detections out of automatic erasure until reviewed."""
+    from . import highres, ppocr_v6
+    from .information import _contains_center
+    from .quality import _area
+
+    rows = ppocr_v6.lines(image, checkpoint) or []
+    if review_crop is not None and read_crop is None:
+        known = {box for box, _, _ in rows}
+        rows.extend(row for row in _detected_lines(image, checkpoint, regions_only=True) if row[0] not in known)
+    if not rows:
+        return []
+    if regions is None:
+        regions = highres.detect(image, checkpoint)
+    existing = [item.approx_bbox for item in items]
+    bubbles = [region for region in regions or () if region.role == "bubble"]
+    protected = [region.bounds for region in regions or () if region.role == "sfx"]
+    additions = []
+    attempts = 0
+    for box, _, _ in rows:
+        x, y, r, b = box
+        if min(r - x, b - y) < 7 or max(r - x, b - y) < 14 or _area(box) > 350_000:
+            continue
+        if any(_contains_center(bubble, box) for bubble in bubbles):
+            continue
+        if any(highres._overlap(box, art) for art in protected):
+            continue
+        if any(highres._overlap(box, prior) for prior in existing) or any(
+            highres._overlap(box, item.approx_bbox) * 2 >= min(_area(box), _area(item.approx_bbox))
+            for item in additions
+        ):
+            continue
+        if attempts == 64 or len(items) + len(additions) >= 1000:
+            break
+        attempts += 1
+        if checkpoint:
+            checkpoint()
+        text = ""
+        with image.crop(box) as crop, crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS) as enlarged:
+            try:
+                if read_crop:
+                    text = read_crop(enlarged).strip()
+                else:
+                    if enlarged.height > 1.8 * enlarged.width:
+                        with enlarged.transpose(Image.Transpose.ROTATE_90) as token:
+                            text, confidence = read_token(token)
+                    else:
+                        text, confidence = read_token(enlarged)
+                    if confidence < 0.65:
+                        text = ""
+            except DomainError as exc:
+                if exc.code != "OCR_FAILED":
+                    raise
+                text = ""
+        if peripheral(box, image.size, text) or _margin_label(image, box, text):
+            continue
+        recovered = False
+        if not _usable_crop_text(text):
+            text = _review_text(image, box, review_crop)
+            if not text or peripheral(box, image.size, text) or _margin_label(image, box, text):
+                continue
+            recovered = True
+        tone = V6_REVIEW_TONE
+        if recovered:
+            from .repair import note_mask
+
+            tone = V6_VISION_REVIEW_TONE
+            mask = note_mask(image, box)
+            if mask is not None:
+                with mask:
+                    if min(r - x, b - y) >= 9 and mask.getbbox() is not None:
+                        tone = "手写"
+        additions.append(Observation(reading_order=len(items) + len(additions) + 1, approx_bbox=box,
+                                     source_text=text, is_mark=not recovered, block_type="other", tone=tone))
+    return additions
+
+
 def recognize(
     image: Image.Image,
     language: str,
@@ -373,6 +466,8 @@ def recognize(
     detect_blocks: bool = False,
     edge: bool = False,
     review: bool = False,
+    supplement: bool = False,
+    review_crop: Callable[[Image.Image], str] | None = None,
 ) -> VisionPage:
     from . import region_review, source_review
 
@@ -409,9 +504,14 @@ def recognize(
         if for_layout and not mark and not lines and not effect and box not in scene_text:
             box = _adjacent_punctuation(image, box)
         if lines and not mark:
-            text = _read_rows(image, lines, read_crop, checkpoint)
-            if review and for_layout:
-                text = source_review.review_list(image, lines, text, read_crop, checkpoint)
+            try:
+                text = _read_rows(image, lines, read_crop, checkpoint)
+                if review and for_layout:
+                    text = source_review.review_list(image, lines, text, read_crop, checkpoint)
+            except DomainError as exc:
+                if review_crop is None or exc.code != "OCR_FAILED":
+                    raise
+                text = ""
         if read_crop is not None and not text:
             if checkpoint:
                 checkpoint()
@@ -437,7 +537,14 @@ def recognize(
                     rows = _detect(np.asarray(cropped.convert("RGB"))[:, :, ::-1].copy())
                     text = " ".join(row[1] for row in rows).strip()
                 else:
-                    text = read_crop(cropped).strip()
+                    try:
+                        text = read_crop(cropped).strip()
+                    except DomainError as exc:
+                        if review_crop is None or exc.code != "OCR_FAILED":
+                            raise
+                        text = ""
+        if not text and not mark and not effect and for_layout:
+            text = _review_text(image, box, review_crop)
         if not text:
             if not effect:
                 continue
@@ -497,4 +604,6 @@ def recognize(
                 items[i] = item.model_copy(update={"approx_bbox": expanded})
         if region_map:
             items = region_review.extend_notes(image, items, instances, checkpoint)
+    if for_layout and supplement:
+        items.extend(_v6_review_items(image, items, instances, read_crop, checkpoint, review_crop))
     return VisionPage(has_text=bool(items), items=items)

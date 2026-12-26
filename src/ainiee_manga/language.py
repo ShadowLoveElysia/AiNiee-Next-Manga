@@ -17,6 +17,7 @@ DRAFT_ONLY = {"review", "compare", "audit", "fix", "render"}
 class LanguagePlan(Model):
     stage: Stage = "run"
     ocr_api: Nonempty | None = None
+    ocr_fallback: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
     text_api: Nonempty | None = None
     review_api: Nonempty | None = None
     visual_api: Nonempty | None = None
@@ -35,6 +36,8 @@ class LanguagePlan(Model):
 
     @model_validator(mode="after")
     def validate_plan(self):
+        if self.ocr_fallback and (self.stage not in {"run", "ocr"} or not self.ocr_api):
+            raise ValueError("Choose a vision OCR preset for local fallback")
         if self.stage in REUSE_ONLY and self.ocr_api:
             raise ValueError("This stage cannot use an OCR preset")
         if self.refresh_ocr and self.stage in REUSE_ONLY:
@@ -100,7 +103,7 @@ def preferences(project):
         options = json.loads(row[0])["options"]
         plan = LanguagePlan.model_validate(options["language"])
         values = plan.model_dump(
-            exclude={"affected", "refresh_ocr", "auto_review", "stage"}, exclude_none=True
+            exclude={"affected", "refresh_ocr", "auto_review", "ocr_fallback", "stage"}, exclude_none=True
         )
         for name in ("ocr_api", "text_api", "review_api", "visual_api"):
             if name not in values:

@@ -14,12 +14,18 @@ from .errors import DomainError
 
 _LOCK = RLock()
 HIGHRES = "koharu_layout_highres"
+PPOCR_V6 = "ppocr-v6-det"
 _FILES = {
     HIGHRES: "model.onnx",
+    PPOCR_V6: "PP-OCRv6_det_medium.onnx",
     "ctd": "comic-text-detector.onnx",
     "bubble-seg": "model_dynamic.onnx",
     "lama": "lama_fp32.onnx",
 }
+
+
+def vision_ocr_fallback_enabled():
+    return os.environ.get("AINIEE_MANGA_PRESET") in {"recommended", "quality", "highres"}
 
 
 def model_enabled(key):
@@ -72,9 +78,10 @@ def _session(path, mtime, gpu):
     opts.log_severity_level = 3
     opts.intra_op_num_threads = 2
     opts.inter_op_num_threads = 1
-    return ort.InferenceSession(
-        str(path), sess_options=opts, providers=providers() if gpu else ["CPUExecutionProvider"]
-    )
+    active = providers() if gpu else ["CPUExecutionProvider"]
+    if gpu and path.name == _FILES[PPOCR_V6] and active[0] == "CUDAExecutionProvider":
+        active[0] = ("CUDAExecutionProvider", {"cudnn_conv_algo_search": "HEURISTIC"})
+    return ort.InferenceSession(str(path), sess_options=opts, providers=active)
 
 
 _cpu_only = set()
@@ -87,6 +94,8 @@ def note_device(name, active, fallback=False):
         label = "CPU_FALLBACK" if fallback is True else "CPU_UNAVAILABLE"
     if name == _FILES[HIGHRES]:
         name = "HighRes"
+    elif name == _FILES[PPOCR_V6]:
+        name = "PP-OCRv6"
     _observed.devices = {**getattr(_observed, "devices", {}), name: label}
 
 
@@ -108,6 +117,9 @@ def recognition_revision(ocr, *, edge=False):
         package = None
     paths = [Path(os.environ["AINIEE_MANGA_REC_MODEL"])] if os.environ.get("AINIEE_MANGA_REC_MODEL") else []
     revisions = []
+    if ocr in {"rapidocr", "hayai"} and (detector := _model(PPOCR_V6)):
+        paths.append(detector)
+        revisions.append("ppocr-v6-2x-tiles")
     if ocr == "hayai":
         revisions.extend(["local-quantity-cells-1", "scene-regions-3"])
         paths.extend(hayai._MODEL.glob("*"))

@@ -150,7 +150,8 @@ def _recover(project, journal, config, request):
     if not opts.local_only and not config:
         raise DomainError("HOST_REQUIRED", "Host unavailable")
     if (
-        bool(not opts.traditional or opts.traditional.sends_images or opts.visual_target)
+        bool(not opts.traditional or opts.traditional.sends_images or opts.visual_target
+             or (opts.language and opts.language.ocr_fallback))
         != request.allow_images
     ):
         raise DomainError("CLOUD_DISABLED", "Confirm the original image scope")
@@ -486,7 +487,12 @@ def desk_router(store: Store, execution: WebExecution | None):
                 and body.max_calls == 1
             ):
                 raise DomainError("OPTIONS_REQUIRED", "Choose exactly one mark for text translation")
-        if (body.traditional and body.traditional.sends_images) or (
+        fallback = bool(body.language and body.language.ocr_fallback)
+        if fallback and (
+            not execution or body.region_id or body.mark_id or body.action not in {"run", "replan"}
+        ):
+            raise DomainError("OPTIONS_REQUIRED", "Vision fallback requires a page recognition task", 422)
+        if fallback or (body.traditional and body.traditional.sends_images) or (
             not body.traditional and body.vision_service
         ):
             if not body.allow_cloud or not body.allow_images or body.reviewed or not body.vision_service:

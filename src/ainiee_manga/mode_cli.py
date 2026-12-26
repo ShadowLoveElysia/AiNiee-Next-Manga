@@ -224,7 +224,16 @@ def start_run(project, journal, args):
             raise DomainError("EDIT_CONFLICT", "Reviewed draft requires an unscripted page")
         reviewed = bind_observations(page, VisionPage(has_text=True, items=args.reviewed))
     target = None
-    if (traditional and traditional.sends_images) or (
+    from .vision_models import vision_ocr_fallback_enabled
+
+    fallback = bool(plan and plan.ocr_fallback)
+    if fallback and (
+        not traditional or traditional.sends_images
+        or not vision_ocr_fallback_enabled()
+        or not getattr(args, "vision_service", None)
+    ):
+        raise DomainError("OPTIONS_REQUIRED", "Vision fallback needs local OCR and a supported preset", 422)
+    if fallback or (traditional and traditional.sends_images) or (
         not traditional and getattr(args, "vision_service", None)
     ):
         if local or not args.allow_images or not args.allow_cloud or reviewed:

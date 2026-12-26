@@ -136,6 +136,7 @@ def create_app(data_dir: Path, token: str, *, execution: WebExecution | None = N
         except DomainError:
             highres = {"status": "unsupported", "reason_key": "errors.model_invalid"}
         return Capabilities(
+            ocr_fallback=bool(execution and local_ocr.available() and vision_models.vision_ocr_fallback_enabled()),
             stages={
                 **{name: local for name in ("detect", "mask", "inpaint")},
                 vision_models.HIGHRES: highres,

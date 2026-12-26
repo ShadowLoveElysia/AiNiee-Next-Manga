@@ -47,6 +47,7 @@ class Capabilities(Model):
     layered_preview: bool = True
     saved_layers: bool = True
     language_stages: bool = True
+    ocr_fallback: bool = False
     unattended: bool = True
     lettering_options: bool = True
     font_presets: list[FontPreset] = Field(default_factory=lambda: list(get_args(FontPreset)))

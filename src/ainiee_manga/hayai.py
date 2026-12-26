@@ -73,15 +73,16 @@ def read_crop(image: Image.Image) -> str:
             with image.convert("RGB") as region:
                 from .vision_models import providers, note_device
 
+                # The pinned ONNX reader uses greedy argmax without a repetition penalty.
                 fallback = False
                 try:
                     reader = _reader()
-                    text = reader.ocr(region)
+                    text = reader.ocr(region, max_patches="auto")
                 except Exception:
                     if len(providers()) == 1:
                         raise
                     reader = _reader(True)
-                    text = reader.ocr(region)
+                    text = reader.ocr(region, max_patches="auto")
                     fallback = True
                 for label, attr in (("Hayai", "prefill_sess"), ("Hayai decode", "decode_sess")):
                     session = getattr(reader, attr, None)

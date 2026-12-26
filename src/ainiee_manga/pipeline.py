@@ -76,7 +76,7 @@ class Pipeline:
             ):
                 raise DomainError("PROVIDER_ENDPOINT_INVALID", "Recognition target mismatch", 422)
             self.provider = CloudProvider(job.options.vision_model, timeout=timeout, service=service)
-        elif mode.sends_images:
+        elif mode.sends_images or (job.options.language and job.options.language.ocr_fallback):
             if job.options.local_only:
                 raise DomainError("CLOUD_DISABLED", "Cannot upload local-only pages", 403)
             service = service or vision_service(job.options.vision_model)
@@ -203,9 +203,10 @@ class Pipeline:
         from .rendering import _png
 
         raw = _png(image)
+        fallback = bool(self.lang.plan and self.lang.plan.ocr_fallback)
         fingerprint = digest(
             [
-                "crop-v1",
+                "crop-fallback-v1" if fallback else "crop-v1",
                 self.job.options.recognition_target,
                 sha256(raw).hexdigest(),
                 self.job.id
@@ -213,7 +214,11 @@ class Pipeline:
                 else None,
             ]
         )
-        data = self.call("ocr_crop", fingerprint, lambda: {"text": self.provider.transcribe_crop(raw)})
+        def transcribe():
+            if fallback:
+                return {"text": self.provider.transcribe_crop(raw, allow_unreadable=True)}
+            return {"text": self.provider.transcribe_crop(raw)}
+        data = self.call("ocr_crop", fingerprint, transcribe)
         return data["text"]
 
     def _local_transcript(self, page: Page) -> tuple[str, Transcript]:
@@ -262,6 +267,8 @@ class Pipeline:
                     detect_blocks=self.job.options.traditional.ocr == "hayai",
                     edge=edge,
                     review=crosscheck and mode.ocr == "hayai",
+                    supplement=not mode.sends_images,
+                    review_crop=self._read_crop if self.lang.plan and self.lang.plan.ocr_fallback else None,
                     read_crop={"hayai": hayai.read_crop, "cloud_ocr": self._read_crop}.get(
                         self.job.options.traditional.ocr
                     ),
@@ -468,8 +475,13 @@ class Pipeline:
         by_id.update(kept)
         script = script.model_copy(update={"items": [by_id[i.item_id] for i in complete.items]})
         script = checked_translation(page, complete, script, rules, previous)
+        from .local_ocr import V6_VISION_REVIEW_TONE, V6_REVIEW_TONE
+
         mode = self.job.options.traditional
         for line in script.items:
+            if line.tone == V6_VISION_REVIEW_TONE:
+                line.keep_original = True
+                line.tone = V6_REVIEW_TONE
             old = prior.get(line.item_id)
             if old and old.layout:
                 line.layout = old.layout
@@ -584,9 +596,17 @@ class Pipeline:
             outcome = render_traditional(self, page, self.memory.observe(page))
         else:
             outcome = render_page(self, page)
-        if result.get("uncertain"):
+        from .local_ocr import V6_REVIEW_TONE
+
+        pending_supplement = page.script and any(
+            item.tone == V6_REVIEW_TONE and (item.keep_original or (item.is_mark and not item.mark_translated))
+            for item in page.script.items
+        )
+        if result.get("uncertain") or pending_supplement:
             outcome.update(state="needs_review", qa_passed=False)
-            outcome.setdefault("issues", []).append("uncertain_ocr")
+            issues = outcome.setdefault("issues", [])
+            if "uncertain_ocr" not in issues:
+                issues.append("uncertain_ocr")
         return self.lang.report(page, outcome)
 
     def execute(self) -> dict:
