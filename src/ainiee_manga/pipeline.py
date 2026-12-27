@@ -52,6 +52,18 @@ _REVIEW_ERRORS = {
 }
 
 
+def _translation_history(previous):
+    """Filter provider context without altering the history used to verify the script."""
+    history = []
+    for page in previous:
+        items = [item for item in page.items if not item.is_mark and not item.keep_original]
+        history.append(page.model_copy(update={
+            "items": items,
+            "page_summary": page.page_summary if len(items) == len(page.items) else "",
+        }))
+    return history
+
+
 class Pipeline:
     def __init__(
         self,
@@ -266,6 +278,9 @@ class Pipeline:
 
             with working(self.project, page.source) as image:
                 evidence = {}
+                from .ocr_crosscheck import CrossCheck
+
+                cross = CrossCheck(self.metadata.source_language, checkpoint) if mode.ocr == "hayai" else None
                 observed = local_ocr.recognize(
                     image,
                     self.metadata.source_language,
@@ -275,6 +290,7 @@ class Pipeline:
                     review=crosscheck and mode.ocr == "hayai",
                     supplement=not mode.sends_images,
                     evidence=evidence,
+                    cross=cross,
                     review_crop=self._read_crop if self.lang.plan and self.lang.plan.ocr_fallback else None,
                     read_crop={"hayai": hayai.read_crop, "cloud_ocr": self._read_crop}.get(
                         self.job.options.traditional.ocr
@@ -284,7 +300,7 @@ class Pipeline:
                     from . import highres, source_review
                     from .quantities import review_observations
 
-                    if self.metadata.source_language.casefold() in source_review._JAPANESE:
+                    if source_review.japanese(self.metadata.source_language):
                         observed = source_review.recover_corners(
                             image, observed, highres.detect(image, checkpoint), checkpoint
                         )
@@ -300,6 +316,7 @@ class Pipeline:
                             observed,
                             checkpoint,
                             mode.ocr,
+                            cross=cross,
                         )
                     except DomainError as exc:
                         if exc.code not in OCR_ERRORS:
@@ -312,6 +329,11 @@ class Pipeline:
             transcript = bind_observations(page, observed)
             if evidence:
                 # Crop decisions stay local and are never passed to the translation provider.
+                if evidence.get("readings"):
+                    evidence.update(
+                        fingerprint=key, working_hash=page.source.working_hash, revision=page.revision,
+                        source_hash=page.source.content_hash,
+                    )
                 self.job.source_checks.setdefault(page.id, {})["ocr_review"] = evidence
         self.job.devices.update(device_snapshot())
         verify_page_source(self.project, page)
@@ -320,6 +342,7 @@ class Pipeline:
 
     def _single_text(self, page, transcript):
         previous = self.project.previous(page.id)
+        history = _translation_history(previous)
         self.lang.context(page, transcript)
         key = digest(
             [
@@ -336,7 +359,7 @@ class Pipeline:
         result = self.call(
             "translate",
             key,
-            lambda: self.host.translate(self.metadata, transcript, previous, self.rules).model_dump(),
+            lambda: self.host.translate(self.metadata, transcript, history, self.rules).model_dump(),
         )
         returned = checked_translation(
             page, transcript, PageScript.model_validate(result), self.rules, previous
@@ -417,15 +440,7 @@ class Pipeline:
         transcript = transcript.model_copy(
             update={"items": [i for i in transcript.items if i.item_id not in kept]}
         )
-        history = [
-            p.model_copy(
-                update={
-                    "items": [i for i in p.items if not i.is_mark and not i.keep_original],
-                    "page_summary": "" if any(i.is_mark for i in p.items) else p.page_summary,
-                }
-            )
-            for p in previous
-        ]
+        history = _translation_history(previous)
         if transcript.items and not paired:
             self._prepare_host()
         self.lang.context(page, transcript)

@@ -2,6 +2,7 @@
 
 import re
 import sys
+from collections.abc import Callable
 from functools import lru_cache
 
 _HAN = re.compile(r"[㐀-鿿]+")
@@ -13,6 +14,44 @@ _DIALOGUE_MARK = re.compile(
     re.IGNORECASE,
 )
 _FULL_WIDTH = str.maketrans(".:;", "。：；")
+_quote_normalizer: Callable[[str], str] | None = None
+
+
+def configure_quotes(normalize: Callable[[str], str]) -> None:
+    """The managed host supplies the same quote conversion used for Japanese novels."""
+    global _quote_normalizer
+    _quote_normalizer = normalize
+
+
+def lettering_items(items, project, options):
+    """Apply the saved preference to render copies only, before fitting and readback."""
+    from .bridge.translator import _chinese
+    from .errors import DomainError
+    from .ocr_text import japanese
+
+    if not options or not options.japanese_quotes:
+        return items
+    target = project.target_language.strip().casefold()
+    if not _chinese(target) and target not in {"繁体中文", "簡體中文", "yue"}:
+        return items
+    source = project.source_language.strip().casefold()
+    if not japanese(source) and source != "auto":
+        return items
+    if _quote_normalizer is None:
+        raise DomainError("HOST_UNAVAILABLE", "Japanese quote style requires a compatible host")
+    result = []
+    for item in items:
+        if (
+            item.locked
+            or item.keep_original
+            or (item.is_mark and not item.mark_translated)
+            or (source == "auto" and not KANA.search(item.source_text))
+        ):
+            result.append(item)
+            continue
+        text = _quote_normalizer(item.target_text)
+        result.append(item if text == item.target_text else item.model_copy(update={"target_text": text}))
+    return result
 
 
 def dialogue_marks(text):

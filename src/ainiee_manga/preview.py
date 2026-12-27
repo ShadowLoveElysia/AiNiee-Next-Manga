@@ -8,6 +8,7 @@ from io import BytesIO
 from pydantic import Field
 from .assets import ingest_asset, verify_page_source
 from .autocheck import PageChecks
+from .chinese import lettering_items
 from .errors import DomainError
 from .jobs import exclusive
 from .layers import prepare, lettering_layers, flatten
@@ -113,7 +114,8 @@ def _page(project, page_id, body):
 
 def preview(project, page_id, body):
     page = _page(project, page_id, body)
-    items = body.script.items
+    metadata = project.metadata()
+    items = lettering_items(body.script.items, metadata, body.lettering)
     key, paper = _paper(project, page, items, body.auto_repair)
     paper.lettering = body.lettering
     patches = []
@@ -124,7 +126,7 @@ def preview(project, page_id, body):
                 with paper.clean.crop(item.approx_bbox) as patch:
                     patches.append({"bounds": item.approx_bbox, "image": _encode(patch)})
     for name, record, tile in lettering_layers(
-        paper, items, "auto", lambda: None, language=project.metadata().target_language
+        paper, items, "auto", lambda: None, language=metadata.target_language
     ):
         with tile:
             letters.append({"id": name, **record, "image": _encode(tile)})
@@ -146,7 +148,7 @@ def save(project, page_id, body):
         archive = InkArchive(project)
         result, _ = flatten(
             paper,
-            script.items,
+            lettering_items(script.items, snapshot.project, paper.lettering),
             "auto",
             lambda: None,
             plan,

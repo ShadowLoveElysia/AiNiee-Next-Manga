@@ -88,7 +88,10 @@ def _normalize(original: Path, working: Path) -> tuple[str, Size, Size, int, lis
                 raise DomainError("IMAGE_UNSUPPORTED", "Only single-frame images are supported", 415)
             mime = FORMATS[image.format]
             orientation = image.getexif().get(274, 1)
-            if not isinstance(orientation, int) or orientation not in range(1, 9):
+            # Some JPEG encoders emit 0 for an unspecified orientation. Pillow displays it unrotated.
+            if mime == "image/jpeg" and type(orientation) is int and orientation == 0:
+                orientation = 1
+            if type(orientation) is not int or orientation not in range(1, 9):
                 raise DomainError("IMAGE_ORIENTATION_INVALID", "Invalid EXIF orientation", 422)
             ImageOps.exif_transpose(image, in_place=True)
             rgba = image.convert("RGBA")

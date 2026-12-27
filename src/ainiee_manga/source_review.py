@@ -10,12 +10,13 @@ from .errors import DomainError
 from . import highres, local_ocr
 from .margins import peripheral
 from .models import Observation
+from .ocr_text import JAPANESE, japanese
 
 _LINE_ASPECT = 1.25
+_JAPANESE = JAPANESE
 _SINGLE_LINE_IOU = 0.70
 _BULLETS = "・·●•▪"
 _LIST_PREFIX = re.compile(r"^[・·●•▪][㐀-鿿](?:入り|風|味|付き|添え|仕立て)")
-_JAPANESE = {"ja", "ja-jp", "japanese", "日本語", "日語", "日语"}
 
 
 def _bullet_offset(crop):
@@ -125,7 +126,7 @@ def ruby_body(image, box, language):
     """Exclude a separate ruby band from recognition only. Keep the full erasure bounds."""
     import numpy as np
 
-    if language.casefold() not in _JAPANESE:
+    if not japanese(language):
         return box
     x, y, r, b = box
     w, h = r - x, b - y
@@ -147,7 +148,7 @@ def ruby_body(image, box, language):
     return (x, y + u, r, b) if w > h else (x, y, r - u, b)
 
 
-def _note_text(image, box, checkpoint):
+def _note_text(image, box, checkpoint, *, cross=None):
     from .hayai import read_crop
 
     with image.crop(box) as crop:
@@ -156,7 +157,7 @@ def _note_text(image, box, checkpoint):
             checkpoint()
             with crop.resize((crop.width * scale, crop.height * scale), Image.Resampling.LANCZOS) as tile:
                 with ImageOps.expand(tile, 5 * scale, "white") as padded:
-                    s = read_crop(padded).strip()
+                    s = cross.read(padded, box, role="note", margin=5) if cross else read_crop(padded).strip()
             if not 2 <= len(s) <= 36 or not re.search(r"[ぁ-ん]", s):
                 return ""
             if not re.search(r"[㐀-鿿]|(?:です|ます|だよ|だね|だぞ|だって|かな|なの)[！？!?。～〜]*$", s):
@@ -271,17 +272,25 @@ def recover_corners(image, observed, instances, checkpoint):
     return observed.model_copy(update={"items": lines})
 
 
-def _bubble_pitch(lines, bubbles, effects):
+def _bubble_pitch(lines, bubbles, effects, glyphs=()):
     """Give each balloon one vote and keep effect lettering out of the reference scale."""
     from .information import _contains_center
 
     if not bubbles:
         return None
+    sizes = {}
+    for glyph in glyphs:
+        if not any(c.isalnum() for c in glyph["char"]):
+            continue
+        box = tuple(glyph["box"])
+        x, y, r, b = box
+        if min(r - x, b - y) > 0 and max(r - x, b - y) <= 3 * min(r - x, b - y):
+            sizes[box] = max(r - x, b - y)
     samples = {}
-    for line in lines:
+    for line in (*sizes, *lines):
         x, y, r, b = line
         short, long = sorted((r - x, b - y))
-        if long < _LINE_ASPECT * short:
+        if line not in sizes and long < _LINE_ASPECT * short:
             continue
         owner = min(
             (it for it in bubbles if _contains_center(it, line)),
@@ -292,8 +301,16 @@ def _bubble_pitch(lines, bubbles, effects):
         if not owner or highres._overlap(owner.bounds, line) < 0.55 * area:
             continue
         if not any(highres._overlap(line, art) >= 0.5 * area for art in effects):
-            samples.setdefault(owner.bounds, []).append(short)
-    return median(median(heights) for heights in samples.values()) if samples else None
+            heights, anchors = samples.setdefault(owner.bounds, ([], set()))
+            if line in sizes:
+                if sizes[line] < 0.75 * min(owner.bounds[2] - owner.bounds[0], owner.bounds[3] - owner.bounds[1]):
+                    anchors.add(line)
+            else:
+                heights.append(short)
+    pitches = [median(sizes[key] for key in anchors) for _, anchors in samples.values() if anchors]
+    if not pitches:
+        pitches = [median(heights) for heights, _ in samples.values() if heights]
+    return median(pitches) if pitches else None
 
 
 def _effect_line(art, lines):
@@ -317,7 +334,7 @@ def _effect_line(art, lines):
     return score, best
 
 
-def effect_probes(size, instances, rows, *, limit=6, eligible=None, checkpoint=None):
+def effect_probes(size, instances, rows, *, limit=6, eligible=None, checkpoint=None, glyphs=()):
     """Rank local read-only SFX probes. Neither the crop nor its scale grants erasure."""
     from math import hypot
 
@@ -334,7 +351,8 @@ def effect_probes(size, instances, rows, *, limit=6, eligible=None, checkpoint=N
         return []
     lines = sorted({tuple(box) for box, _, _ in rows if valid(box)})
     bubbles = [it for it in instances if it.role == "bubble" and valid(it.bounds)]
-    pitch = _bubble_pitch(lines, bubbles, effects)
+    line_pitch = _bubble_pitch(lines, bubbles, effects)
+    glyph_pitch = _bubble_pitch((), bubbles, effects, glyphs) if glyphs else None
     ranked = []
     for index, art in enumerate(effects):
         if checkpoint and index % 16 == 0:
@@ -356,13 +374,15 @@ def effect_probes(size, instances, rows, *, limit=6, eligible=None, checkpoint=N
         )
         short, long = sorted((line[2] - line[0], line[3] - line[1]))
         # Without text anchors use panel scale only to prioritize probes, never to discard oversized ink.
-        reference = pitch or min(panel[2] - panel[0], panel[3] - panel[1]) / 24
+        reference = line_pitch or min(panel[2] - panel[0], panel[3] - panel[1]) / 24
         near = gap <= 0.5 * reference
         aligned = long >= _LINE_ASPECT * short
         strong = score >= _SINGLE_LINE_IOU
         if not (strong or near or aligned):
             continue
         # A convincing match survives even if its lettering is much larger than ordinary dialogue.
+        # Character sizes rank already eligible probes. They must not suppress a nearby line.
+        reference = glyph_pitch or reference
         scale = min(reference, short) / max(reference, short)
         ranked.append(((strong, near, aligned, score * scale, score), art, line))
     result = []
@@ -414,11 +434,11 @@ def handwritten_groups(image, instances, checkpoint):
     return found
 
 
-def recover_notes(image, language, observed, instances, checkpoint):
+def recover_notes(image, language, observed, instances, checkpoint, *, cross=None):
     """Recheck uncovered panel lettering at local scale without lowering global thresholds."""
     from .repair import note_mask
 
-    if language.casefold() not in _JAPANESE or not observed.items or len(observed.items) >= 1000:
+    if not japanese(language) or not observed.items or len(observed.items) >= 1000:
         return observed
     panels = [it.bounds for it in instances if it.role == "panel"]
     occupied = [it.bounds for it in instances if it.role in {"text", "sfx"}]
@@ -453,9 +473,17 @@ def recover_notes(image, language, observed, instances, checkpoint):
             if attempts >= 12 or len(extra) + len(observed.items) >= 1000:
                 break
             attempts += 1
-            text = _note_text(image, box, checkpoint)
+            text = _note_text(image, box, checkpoint, cross=cross)
             if text and note_mask(image, box) is not None:
-                extra.append(Observation(approx_bbox=box, source_text=text, reading_order=1, tone="手写"))
+                pending = cross is not None and box in cross.pending
+                if pending:
+                    cross.counts["ocr_pending"] += 1
+                extra.append(
+                    Observation(
+                        approx_bbox=box, source_text=text, reading_order=1, tone="手写",
+                        is_mark=pending, block_type="other" if pending else "dialogue",
+                    )
+                )
                 occupied.append(box)
     if not extra:
         return observed

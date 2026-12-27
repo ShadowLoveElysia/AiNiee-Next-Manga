@@ -348,7 +348,11 @@ def execute(project: ProjectStore, args):
     if args.command == "audit":
         return audit_candidate(project, args.page_id, args.candidate_id)
     if args.command == "run":
-        lettering = LetteringOptions(font=args.font_preset, punctuation=args.punctuation)
+        lettering = LetteringOptions(
+            font=args.font_preset,
+            punctuation=args.punctuation,
+            japanese_quotes=getattr(args, "japanese_quotes", False),
+        )
         if (
             args.direction != "auto" or args.ocr != "rapidocr" or lettering != LetteringOptions()
         ) and args.engine != "traditional":

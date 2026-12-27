@@ -128,7 +128,13 @@ def recognition_revision(ocr, *, edge=False):
             # The optional detector reports the error on the page without blocking primary OCR.
             revisions.append("ppocr-v6-invalid")
     if ocr == "hayai":
-        revisions.extend(["local-quantity-cells-1", "scene-regions-3", "effect-probe-1", "directional-recrop-1"])
+        from . import charspot
+
+        ready = charspot.available()
+        revisions.extend(["kana-source-1", "crosscheck-2", charspot.mode(), ready])
+        if ready:
+            revisions.append("charspot-v2-base-cpu-3f3bbaed")
+        revisions.extend(["local-quantity-cells-1", "scene-regions-3", "effect-probe-2", "directional-recrop-1"])
         model = hayai.selection()
         revisions.extend([model.revision, os.environ.get("AINIEE_MANGA_DEVICE", "auto")])
         paths.extend(model.files)

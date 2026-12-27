@@ -14,6 +14,7 @@ from PIL import Image
 
 from .errors import DomainError
 from .models import Observation
+from .ocr_text import japanese
 from .margins import V6_REVIEW_TONE, V6_VISION_REVIEW_TONE, peripheral
 from .planning import VisionPage
 from .strips import iter_strips, plan_strips
@@ -156,7 +157,7 @@ def _vertical_groups(lines):
 
 def _reading_order(items, language):
     # Cluster by line height before sorting across the page. Japanese panels read right to left.
-    rtl = language.casefold() in {"ja", "japanese", "日本語", "日语"}
+    rtl = japanese(language)
     ordered = []
     band = []
     boundary = -1
@@ -344,7 +345,7 @@ def _regions(
     return _reading_order(_vertical_groups((box, text) for box, text, _ in rows), language)
 
 
-def _read_rows(image, rows, read_crop, checkpoint):
+def _read_rows(image, rows, read_crop, checkpoint, *, cross=None, owner=None):
     from PIL import ImageOps, ImageStat
 
     lines = []
@@ -356,7 +357,10 @@ def _read_rows(image, rows, read_crop, checkpoint):
             margin = min(6, max(2, round(crop.height * 0.10)))
             color = tuple(ImageStat.Stat(crop).median)
             with ImageOps.expand(crop, margin, fill=color) as padded:
-                text = read_crop(padded).strip()
+                text = (
+                    cross.read(padded, box, owner=owner, role="row", margin=margin)
+                    if cross else read_crop(padded).strip()
+                )
         if not text:
             return ""
         lines.append(text)
@@ -385,7 +389,7 @@ def _split_block(plan, region, items, read_crop, remaining):
         return False
     plan.counts["split_attempts"] += 1
     try:
-        values = _read_rows(plan.image, split, read_crop, plan.checkpoint).splitlines()
+        values = _read_rows(plan.image, split, read_crop, plan.checkpoint, cross=plan.cross).splitlines()
     except DomainError as exc:
         plan.failed(exc)
         return False
@@ -402,10 +406,12 @@ def _split_block(plan, region, items, read_crop, remaining):
     return True
 
 
-def _supplement_text(image, box, read_crop):
+def _supplement_text(image, box, read_crop, cross=None):
     with image.crop(box) as crop, crop.resize(
         (crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS
     ) as enlarged:
+        if cross:
+            return cross.read(enlarged, box, role="supplement")
         if read_crop:
             return read_crop(enlarged).strip()
         if enlarged.height > 1.8 * enlarged.width:
@@ -452,7 +458,7 @@ def _v6_review_items(image, items, regions, read_crop, checkpoint, review_crop=N
             checkpoint()
         plan.counts["supplement_reads"] += 1
         try:
-            text = _supplement_text(image, box, read_crop)
+            text = _supplement_text(image, box, read_crop, plan.cross)
         except DomainError as exc:
             plan.failed(exc)
             if exc.code != "OCR_FAILED":
@@ -506,12 +512,19 @@ def recognize(
     supplement: bool = False,
     review_crop: Callable[[Image.Image], str] | None = None,
     evidence: dict | None = None,
+    cross=None,
 ) -> VisionPage:
-    from . import region_review, source_review
+    from . import hayai, region_review, source_review
 
     items = []
     instances = None
     scene_text = {}
+    if for_layout and supplement and detect_blocks and read_crop is hayai.read_crop:
+        from .ocr_crosscheck import CrossCheck
+
+        cross = cross or CrossCheck(language, checkpoint)
+    else:
+        cross = None
     if detect_blocks and read_crop is not None:
         from . import highres, information
 
@@ -520,7 +533,7 @@ def recognize(
             from .scene_detection import recover
 
             instances = region_review.separate_stacks(image, instances, checkpoint)
-            instances, scene_text = recover(image, language, instances, checkpoint, read_crop)
+            instances, scene_text = recover(image, language, instances, checkpoint, read_crop, cross=cross)
     if instances is None:
         blocks = _regions(
             image, language, checkpoint, regions_only=read_crop is not None, detect_blocks=detect_blocks
@@ -535,7 +548,7 @@ def recognize(
     if for_layout and supplement and (detect_blocks or read_crop is None):
         from .ocr_review import PageReview
 
-        plan = PageReview(image, instances, checkpoint, evidence)
+        plan = PageReview(image, instances, checkpoint, evidence, cross=cross)
         plan.associate(blocks)
         plan.local_reader = detect_blocks and read_crop is not None
     observed_regions = {}
@@ -555,7 +568,7 @@ def recognize(
             box = _adjacent_punctuation(image, box)
         if lines and not mark:
             try:
-                text = _read_rows(image, lines, read_crop, checkpoint)
+                text = _read_rows(image, lines, read_crop, checkpoint, cross=cross, owner=detected)
                 if review and for_layout:
                     text = source_review.review_list(image, lines, text, read_crop, checkpoint)
             except DomainError as exc:
@@ -589,7 +602,10 @@ def recognize(
                     text = " ".join(row[1] for row in rows).strip()
                 else:
                     try:
-                        text = read_crop(cropped).strip()
+                        text = (
+                            cross.read(cropped, crop_box, owner=detected)
+                            if cross else read_crop(cropped).strip()
+                        )
                     except DomainError as exc:
                         if review_crop is None or exc.code != "OCR_FAILED":
                             raise
@@ -599,6 +615,9 @@ def recognize(
                 if recropped:
                     box = plan.protected[detected]
         recovered = False
+        if cross and not text and not mark and not effect:
+            # Present a local-only proposal as a protected mark. Never submit it for translation.
+            text = cross.proposals.get(detected, "")
         if not text and not mark and not effect and for_layout:
             text = _review_text(image, box, review_crop)
             recovered = bool(text)
@@ -624,7 +643,10 @@ def recognize(
             kind, tone, mark = "sfx", "拟声词", True
         elif recovered or recropped:
             kind, tone, mark = "other", V6_VISION_REVIEW_TONE if recovered else "重裁待复核", True
-        elif for_layout and language.casefold() in source_review._JAPANESE and not mark:
+        elif cross and detected in cross.pending and not mark:
+            kind, mark = "other", True
+            plan.counts["ocr_pending"] += 1
+        elif for_layout and japanese(language) and not mark:
             if region_review.impact(text, box, instances):
                 kind, tone, mark = "sfx", "拟声词", True
         if plan:

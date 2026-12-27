@@ -46,18 +46,21 @@ def _support(region):
 class PageReview:
     """Collect geometric evidence separately from recognized text and erasure permissions."""
 
-    def __init__(self, image, instances, checkpoint, evidence=None):
+    def __init__(self, image, instances, checkpoint, evidence=None, *, cross=None):
         self.image = image
         self.instances = instances or ()
         self.checkpoint = checkpoint
-        self.counts = Counter()
-        self.warnings = []
+        self.cross = cross
+        self.counts = cross.counts if cross else Counter()
+        self.warnings = cross.warnings if cross else []
         self.records = []
         self.groups = defaultdict(list)
         self.assigned = {}
         self.occupied = []
         if evidence is not None:
             evidence.update(counts=self.counts, warnings=self.warnings, regions=self.records)
+            if cross:
+                evidence.update(readings=cross.records, charspot_mode=cross.mode)
         try:
             rows = ppocr_v6.lines(image, checkpoint)
         except DomainError as exc:
@@ -181,7 +184,10 @@ class PageReview:
                 return text, False
             self.recrops.add(box)
             with self.image.crop(bounds) as retry:
-                second = read_crop(retry).strip()
+                second = (
+                    self.cross.read(retry, bounds, owner=box, role="recrop")
+                    if self.cross else read_crop(retry).strip()
+                )
         except DomainError as exc:
             self.failed(exc)
             return text, False
@@ -219,6 +225,7 @@ class PageReview:
                 self.image.size,
                 self.instances,
                 self.rows,
+                glyphs=self.cross.glyphs if self.cross else (),
                 checkpoint=self.checkpoint,
                 eligible=lambda line: self._eligible(line) and not intersects_text(line, self.occupied),
             ):

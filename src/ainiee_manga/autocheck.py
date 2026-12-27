@@ -262,7 +262,7 @@ def discard_duplicate_marks(observed):
     )
 
 
-def verify_source(image, language, observed, checkpoint, ocr):
+def verify_source(image, language, observed, checkpoint, ocr, *, cross=None):
     """A second local detector may recover a missed balloon or corroborate an empty page."""
     from .information import _contains_center
 
@@ -274,7 +274,7 @@ def verify_source(image, language, observed, checkpoint, ocr):
     if instances and ocr == "hayai" and observed.items:
         from .source_review import recover_notes
 
-        observed = recover_notes(image, language, observed, instances, checkpoint)
+        observed = recover_notes(image, language, observed, instances, checkpoint, cross=cross)
     if observed.items and not any(
         not any(_contains_center(b, it.approx_bbox) for it in observed.items) for b in bubbles
     ):

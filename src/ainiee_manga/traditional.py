@@ -231,9 +231,9 @@ def _inspect_render(original, result, page, plan, printed, checks, language, enh
         report = _visual_review(run, page, original, result, printed, checks, report, language)
     if checks.enabled:
         from .quantities import corroborate, mismatch
-        from .source_review import _JAPANESE
+        from .ocr_text import japanese as is_japanese
 
-        japanese = run.metadata.source_language.casefold() in _JAPANESE
+        japanese = is_japanese(run.metadata.source_language)
         for it in page.script.items:
             if it.item_id not in plan or it.is_mark or it.block_type == "sfx":
                 continue
@@ -298,10 +298,11 @@ def _visual_review(run, page, original, result, printed, checks, local, language
 def _compose_with_fallback(run, page, original, check):
     """Retry only local, item-scoped failures. A skipped box remains part of the saved script."""
     from .autocheck import PageChecks
+    from .chinese import lettering_items
     from .margins import keep
 
     mode = run.job.options.traditional
-    items = page.script.items.copy()
+    items = list(lettering_items(page.script.items, run.metadata, mode.lettering))
     skipped = {}
     while True:
         plan = {}
@@ -344,7 +345,7 @@ def _compose_with_fallback(run, page, original, check):
             from . import highres, source_review, hayai
             from .autocheck import OCR_ERRORS
 
-            if run.metadata.source_language.casefold() in source_review._JAPANESE and hayai.available():
+            if source_review.japanese(run.metadata.source_language) and hayai.available():
                 try:
                     checks.notes = source_review.handwritten_groups(
                         original, highres.detect(original, check) or (), check

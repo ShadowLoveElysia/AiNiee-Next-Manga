@@ -16,7 +16,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 
-from . import __version__, hayai, local_ocr, vision_models
+from . import __version__, charspot, hayai, local_ocr, vision_models
 from .assets import FORMATS, MAX_PAGE_PIXELS, MAX_UPLOAD_BYTES, upload_asset, verified_blob
 from .desk import WebExecution, desk_router
 from .errors import DomainError, validation_issues
@@ -145,6 +145,7 @@ def create_app(data_dir: Path, token: str, *, execution: WebExecution | None = N
                 vision_models.HIGHRES: highres,
                 "traditional": {"status": "ready"},
                 "hayai": {"status": "ready" if enabled else "unsupported"},
+                "charspot": {"status": "ready" if enabled and charspot.available() else "unsupported"},
                 **{
                     f"hayai-{key}": {"status": "ready" if key == precision else "unsupported"}
                     for key in hayai.PRECISIONS

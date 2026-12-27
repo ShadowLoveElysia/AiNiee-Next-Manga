@@ -143,6 +143,7 @@ Punctuation = Literal["breaks", "original", "compact"]
 class LetteringOptions(Model):
     font: FontPreset = "auto"
     punctuation: Punctuation = "breaks"
+    japanese_quotes: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
 
 
 class LayoutStyle(Model):

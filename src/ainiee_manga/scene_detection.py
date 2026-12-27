@@ -133,7 +133,30 @@ def _plan(rows):
     return {key: r for key, r in aligned.items() if abs(r.angle) >= 2.5 or abs(r.skew) >= 0.06}
 
 
-def _read_line(image, box, row, language, read_crop):
+def project_glyphs(glyphs, quad, size, margin):
+    """Map a padded, rectified row back to its page. Invalid geometry forces line-level review."""
+    import cv2
+    import numpy as np
+
+    if not glyphs:
+        return []
+    w, h = size[0] - margin, size[1] - margin
+    rect = np.float32([[margin, margin], [w, margin], [w, h], [margin, h]])
+    try:
+        transform = cv2.getPerspectiveTransform(rect, np.float32(quad))
+        corners = np.float32([
+            [(x, y), (r, y), (r, b), (x, b)] for x, y, r, b in (g["box"] for g in glyphs)
+        ])
+        projected = cv2.perspectiveTransform(corners, transform)
+    except (cv2.error, ValueError):
+        return []
+    if not np.isfinite(projected).all():
+        return []
+    boxes = np.concatenate((projected.min(axis=1), projected.max(axis=1)), axis=1)
+    return [dict(glyph, box=box) for glyph, box in zip(glyphs, boxes.tolist(), strict=True)]
+
+
+def _read_line(image, box, row, language, read_crop, *, cross=None):
     import cv2
     import numpy as np
     from PIL import Image, ImageOps
@@ -158,7 +181,10 @@ def _read_line(image, box, row, language, read_crop):
                 return text
         rim = np.concatenate((pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1]))
         color = tuple(map(int, np.median(rim, axis=0)))
-        with ImageOps.expand(flat, max(2, min(6, h // 10)), fill=color) as padded:
+        margin = max(2, min(6, h // 10))
+        with ImageOps.expand(flat, margin, fill=color) as padded:
+            if cross:
+                return cross.read(padded, box, role="scene", margin=margin, quad=row.corners)
             return read_crop(padded).strip()
 
 
@@ -244,7 +270,7 @@ def _owners(group, instances):
     return replaced
 
 
-def recover(image, language, instances, checkpoint, read_crop):
+def recover(image, language, instances, checkpoint, read_crop, *, cross=None):
     from .margins import peripheral
 
     if not local_ocr.available() or not any(it.role == "panel" for it in instances):
@@ -261,7 +287,7 @@ def recover(image, language, instances, checkpoint, read_crop):
             for box, row in group.items():
                 if checkpoint:
                     checkpoint()
-                text = _read_line(image, box, row, language, read_crop)
+                text = _read_line(image, box, row, language, read_crop, cross=cross)
                 if not 2 <= len(text) <= 80 or sum(c.isalnum() for c in text) < 2:
                     break
                 if peripheral(box, image.size, text) or local_ocr._margin_label(image, box, text):
