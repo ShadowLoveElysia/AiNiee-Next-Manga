@@ -23,6 +23,7 @@ from .models import (
     RevisionRequest,
 )
 from .planning import CONTEXT_PAGES, HostScript, context_digest
+from .ocr_decisions import decide, restore_scripts
 from .review import apply_review, invalidate_render
 from .storage import EventStore, encode, identifier, now, publish_directory
 
@@ -110,6 +111,7 @@ class ProjectStore(EventStore):
             }
             if len(pages) != len(project.page_order) or set(pages) != set(project.page_order):
                 raise DomainError("PROJECT_INVALID", "The page index is inconsistent", 422)
+            restore_scripts(conn, pages)
             return Bootstrap(
                 project=project,
                 pages=[pages[key] for key in project.page_order],
@@ -122,7 +124,9 @@ class ProjectStore(EventStore):
         row = conn.execute("SELECT body FROM pages WHERE id=?", (page_id,)).fetchone()
         if row is None:
             raise DomainError("PAGE_NOT_FOUND", "Page not found", 404)
-        return Page.model_validate_json(row[0])
+        page = Page.model_validate_json(row[0])
+        restore_scripts(conn, {page.id: page}, page.id)
+        return page
 
     def page(self, page_id: str) -> Page:
         with self.connect() as conn:
@@ -258,7 +262,7 @@ class ProjectStore(EventStore):
                 }
             ).encode()
         ).hexdigest()
-        lock = exclusive(self) if action in {"languages", "undo", "redo"} else nullcontext()
+        lock = exclusive(self) if action in {"languages", "undo", "redo", "ocr_review"} else nullcontext()
         with lock, self.connect(write=True) as conn:
             receipt = conn.execute(
                 "SELECT digest,result FROM receipts WHERE edit_id=?", (request.client_edit_id,)
@@ -289,7 +293,10 @@ class ProjectStore(EventStore):
                 change = json.loads(row["before_body"] if action == "undo" else row["after_body"])
                 position += -1 if action == "undo" else 1
             else:
-                before, change = self._changes(conn, project, request, action, page)
+                if action == "ocr_review" and page:
+                    before, change = decide(conn, self.root, project, page, request)
+                else:
+                    before, change = self._changes(conn, project, request, action, page)
                 step = None
                 if change != before:
                     step = identifier("edit")

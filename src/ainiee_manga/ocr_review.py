@@ -54,13 +54,16 @@ class PageReview:
         self.counts = cross.counts if cross else Counter()
         self.warnings = cross.warnings if cross else []
         self.records = []
+        self.targets = cross.targets if cross else {}
         self.groups = defaultdict(list)
         self.assigned = {}
         self.occupied = []
         if evidence is not None:
-            evidence.update(counts=self.counts, warnings=self.warnings, regions=self.records)
+            evidence.update(counts=self.counts, warnings=self.warnings, regions=self.records, targets=self.targets)
             if cross:
-                evidence.update(readings=cross.records, charspot_mode=cross.mode)
+                evidence.update(
+                    readings=cross.records, missing=cross.missing, charspot_mode=cross.mode
+                )
         try:
             rows = ppocr_v6.lines(image, checkpoint)
         except DomainError as exc:
@@ -176,6 +179,8 @@ class PageReview:
             bounds = region_review.recrop_box(self.image, crop, self.instances, lines=lines)
             if bounds is None:
                 return text, False
+            if self.cross:
+                self.cross.cut(box)
             if any(
                 highres._overlap(bounds, other) > highres._overlap(crop, other)
                 for other in self.quads
@@ -207,12 +212,14 @@ class PageReview:
             coverage=round(_coverage(box, lines), 4),
             lines=lines,
             changed=changed,
-            layout=protected_bounds(box, bounds) if changed else box,
+            layout=protected_bounds(box, bounds) if changed or self.cross else box,
             **({"alternative": second} if changed and text else {}),
         )
-        if changed:
+        # An independently corroborated cut edge stays a risk even if both decodes agree.
+        if changed or (self.cross and text):
             self.protected[box] = protected_bounds(box, bounds)
-        return (text or second, True) if changed else (text, False)
+            return text or second, True
+        return text, False
 
     def candidates(self):
         from .information import _contains_center

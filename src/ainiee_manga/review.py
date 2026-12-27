@@ -74,7 +74,8 @@ def invalidate_render(page: Page) -> dict:
 def _set_script(page: Page, request: SetScript) -> Page:
     script = _validated_script(page, request)
     translated = isinstance(request, HostScript)
-    if page.script == script and not (translated and page.language_stale):
+    # Runtime-only OCR decisions do not participate in script or layer identity.
+    if page.script and page.script.model_dump() == script.model_dump() and not (translated and page.language_stale):
         return page
     return page.model_copy(
         update={

@@ -131,7 +131,7 @@ def recognition_revision(ocr, *, edge=False):
         from . import charspot
 
         ready = charspot.available()
-        revisions.extend(["kana-source-1", "crosscheck-2", charspot.mode(), ready])
+        revisions.extend(["kana-source-1", "crosscheck-3", "review-bindings-1", charspot.mode(), ready])
         if ready:
             revisions.append("charspot-v2-base-cpu-3f3bbaed")
         revisions.extend(["local-quantity-cells-1", "scene-regions-3", "effect-probe-2", "directional-recrop-1"])

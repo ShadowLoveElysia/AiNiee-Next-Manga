@@ -121,7 +121,10 @@ def _tiles(run: Pipeline, page: Page, original, plan, index, feedback, info):
 
 
 def _render(run: Pipeline, page: Page, original, mask, index, feedback, info) -> Asset:
+    from .ocr_decisions import unread_regions
+
     project = run.project
+    unread = tuple(unread_regions(project, page).values())
     items = page.script.items
     active = [it for it in items if not keep(it, original.size)]
     if not active:
@@ -138,12 +141,12 @@ def _render(run: Pipeline, page: Page, original, mask, index, feedback, info) ->
         else:
             data = verified_blob(project.root, page.source.working_hash).read_bytes()
             asset = _render_part(run, page, page.script, data, None, index, feedback)
-            if mask is None and asset.display_size == page.size and len(active) == len(items):
+            if mask is None and asset.display_size == page.size and len(active) == len(items) and not unread:
                 return asset
             result = stack.enter_context(_generated_image(project, asset, original.size, info))
         if mask is not None:
             result = stack.enter_context(compose(original, result, mask))
-        protect(original, result, items)
+        protect(original, result, items, unread=unread)
         return ingest_asset(project, BytesIO(_png(result)))
 
 
@@ -214,6 +217,7 @@ def blend_candidates(project, page_id, base, overlay, mask_path, revision, edit_
     """Merge current renders locally and retain the human decision on the original page."""
     from .review import _matches_script
     from .assets import is_link
+    from .ocr_decisions import unread_regions
 
     page = project.page(page_id)
     if page.revision != revision or page.language_stale or not page.script:
@@ -232,7 +236,7 @@ def blend_candidates(project, page_id, base, overlay, mask_path, revision, edit_
         compose(original, repaint, mask) as result,
     ):
         with working(project, page.source) as source:
-            protect(source, result, page.script.items)
+            protect(source, result, page.script.items, unread=unread_regions(project, page).values())
         asset = ingest_asset(project, BytesIO(_png(result)))
     key = edit_id or "blend_" + digest([page.id, revision, base, overlay, mask_asset.content_hash])
     updated, candidate = _attach(project, page, asset, key)
@@ -264,6 +268,8 @@ def _review(run: Pipeline, page: Page, original, asset: Asset, mask):
 
 
 def render_page(run: Pipeline, page: Page) -> dict:
+    from .ocr_decisions import unread_regions
+
     opts = run.job.options
     feedback = []
     with ExitStack() as stack:
@@ -299,7 +305,10 @@ def render_page(run: Pipeline, page: Page) -> dict:
             if not report.passed:
                 feedback = report.issues
                 continue
-            if opts.accept_passed and not any(pending_review(item) for item in page.script.items):
+            if (
+                opts.accept_passed and not any(pending_review(item) for item in page.script.items)
+                and not unread_regions(run.project, page, pending_only=True)
+            ):
                 run.journal.checkpoint(run.job)
                 verify_page_source(run.project, page)
                 request = AcceptCandidate(

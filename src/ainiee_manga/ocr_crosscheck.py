@@ -9,6 +9,7 @@ from threading import BoundedSemaphore
 from . import charspot, hayai, vision_models
 from .errors import DomainError
 from .ocr_text import compare, japanese, prepare
+from .storage import identifier
 
 _CPU = ThreadPoolExecutor(max_workers=1, thread_name_prefix="charspot")
 _SLOT = BoundedSemaphore(1)
@@ -51,6 +52,9 @@ class CrossCheck:
         self.counts = Counter()
         self.warnings = []
         self.records = []
+        self.targets = {}
+        self.missing = {}
+        self._by_owner = {}
         self.pending = set()
         self.proposals = {}
         self.glyphs = []
@@ -82,9 +86,37 @@ class CrossCheck:
         self.counts["charspot_reads"] += 1
         return result
 
+    def cut(self, owner):
+        """Once clipping has been corroborated, a failed retry cannot authorize erasure."""
+        self.pending.add(owner)
+        for record in self._by_owner.get(owner, ()):
+            if record["role"] == "primary":
+                record["risks"].append("cut")
+
+    def bind(self, item, owner, kind, instances, *, parent=None, rows=(), fallback=False):
+        """Capture the owner before sorting, reflow or a later assignment of script IDs."""
+        from .highres import panel_for
+        from .planning import digest
+
+        records = self._by_owner.get(owner, ())
+        target = dict(
+            owner=owner,
+            parent=parent,
+            kind=kind,
+            rows=rows,
+            fallback=fallback,
+            panel=panel_for(instances, owner),
+            reads=[r["request_id"] for r in records],
+        )
+        if item is None:
+            self.missing[digest(owner)] = target
+        else:
+            self.targets[digest([item.source_text, item.approx_bbox])] = target
+
     def read(self, crop, bounds, *, owner=None, role="primary", margin=0, quad=None):
         """Use the same image for both readers and wait before the caller closes the crop."""
         owner = owner or bounds
+        request_id = identifier("read")
         x, y, r, b = bounds
         padded = (0, 0, *crop.size) if quad is not None else (x - margin, y - margin, r + margin, b + margin)
         future = None
@@ -103,13 +135,27 @@ class CrossCheck:
         for reason in risks:
             self.counts["ocr_" + reason] += 1
         source = prepare(result.text, self.language).strip()
-        record = dict(detection=owner, crop=bounds, role=role, hayai=asdict(result), risks=risks)
+        devices = vision_models.device_snapshot()
+        device = "Hayai " + result.precision.upper()
+        record = dict(
+            request_id=request_id,
+            detection=owner,
+            crop=bounds,
+            role=role,
+            risks=risks,
+            input_size=crop.size,
+            hayai=dict(
+                **asdict(result),
+                version="2.7",
+                device=devices.get(device),
+                decode_device=devices.get(device + " decode"),
+                scores_valid=result.worst_nll is not None,
+            ),
+        )
         if margin:
             record["margin"] = margin
         if quad is not None:
             record["quad"] = quad
-        if role in {"note", "scene"}:
-            record["input_size"] = crop.size
         if source != result.text:
             record["source"] = source
         probe = self.mode == "all" or (self.mode == "auto" and (risks or role != "primary"))
@@ -117,17 +163,25 @@ class CrossCheck:
             alternate = self._alternate(crop, padded, future)
             if alternate is not None:
                 self._compare(record, alternate)
-        if risks or "charspot" in record or "source" in record:
-            self.records.append(record)
-        if "low_confidence" in risks and not record.get("alignment", {}).get("equivalent"):
+            else:
+                risks.append("unavailable")
+        self.records.append(record)
+        self._by_owner.setdefault(owner, []).append(record)
+        if "low_confidence" in risks and not record.get("equivalent"):
             self.pending.add(owner)
-        if "truncated" in risks or "disagreement" in risks or "rejected" in risks:
+        if {"truncated", "disagreement", "rejected", "invalid", "unavailable"}.intersection(risks):
             self.pending.add(owner)
         return source
 
     def _compare(self, record, alternate):
         risks = record["risks"]
-        record["charspot"] = dict(text=alternate.text, rejected=alternate.rejected)
+        record["charspot"] = dict(
+            text=alternate.text,
+            rejected=alternate.rejected,
+            version="v2-base",
+            device="CPU",
+            scores_valid=False,
+        )
         if alternate.rejected:
             self.counts["charspot_rejected"] += 1
             risks.append("rejected")
@@ -149,7 +203,12 @@ class CrossCheck:
             glyphs = project_glyphs(glyphs, record["quad"], record["input_size"], record["margin"])
         match = compare(record["hayai"]["text"], alternate.text, glyphs, record["crop"])
         record["alignment"] = match
-        if not match["equivalent"]:
+        if not match["groups"]:
+            risks.append("invalid")
+            return
+        record["charspot"]["scores_valid"] = True
+        record["equivalent"] = match["same_display"]
+        if not record["equivalent"]:
             risks.append("disagreement")
             self.counts["charspot_conflicts"] += 1
             if (

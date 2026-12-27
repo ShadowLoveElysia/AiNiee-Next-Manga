@@ -36,6 +36,9 @@ from .models import (
     Observation,
 )
 from .pipeline import Pipeline
+from .ocr_decisions import OCRReview, ResolveOCR, review_page
+from .ocr_candidates import Conflict, region_reading
+from .ocr_recheck import RecheckInput, authorize
 from .planning import Transcript, bind_observations
 from .providers import VisionService, require_credentials
 from .rendering import working
@@ -49,6 +52,12 @@ class PreviewRequest(ProjectSnapshot):
 class RegionOCR(ProjectSnapshot):
     bounds: tuple[Revision, Revision, Revision, Revision]
     ocr: Literal["rapidocr", "hayai"]
+    review: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+
+
+class RegionReading(Model):
+    text: str = Field(max_length=16384)
+    review: Conflict | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ApplyVariant(ProjectSnapshot):
@@ -59,7 +68,7 @@ class QueuedVolume(ProjectSnapshot):
     project_id: Id
 
 
-class SubmitJob(ProjectSnapshot):
+class SubmitJob(ProjectSnapshot, RecheckInput):
     language: LanguagePlan | None = None
     visual_service: VisionService | None = Field(default=None, exclude=True)
     queue: list[QueuedVolume] = Field(default_factory=list, max_length=19)
@@ -76,7 +85,7 @@ class SubmitJob(ProjectSnapshot):
     traditional: Traditional | None = None
 
 
-class Recovery(ProjectSnapshot):
+class Recovery(ProjectSnapshot, RecheckInput):
     language: LanguagePlan | None = None
     visual_service: VisionService | None = Field(default=None, exclude=True)
     job_id: Id
@@ -140,6 +149,7 @@ def _recover(project, journal, config, request):
         and not request.allow_cloud
         and not request.allow_images
         and not request.vision_service
+        and not (request.ocr_recheck or request.allow_recheck or request.recheck_service)
         and journal.details(job.id)["terminate_requested"]
     ):
         return journal.skip_unknown(job.id)
@@ -147,11 +157,15 @@ def _recover(project, journal, config, request):
         raise DomainError("HOST_RULES_CHANGED", "Restore the original language settings")
     if request.traditional != opts.traditional or opts.local_only == request.allow_cloud or opts.local_model:
         raise DomainError("CLOUD_DISABLED", "Resume with the original scope")
+    _, recheck_target = authorize(
+        request, mode=opts.traditional, language=opts.language, total=opts.max_calls, previous=opts,
+    )
     if not opts.local_only and not config:
         raise DomainError("HOST_REQUIRED", "Host unavailable")
     if (
         bool(not opts.traditional or opts.traditional.sends_images or opts.visual_target
-             or (opts.language and opts.language.ocr_fallback))
+             or (opts.language and opts.language.ocr_fallback)
+             or (opts.ocr_recheck and opts.ocr_recheck.provider == "cloud"))
         != request.allow_images
     ):
         raise DomainError("CLOUD_DISABLED", "Confirm the original image scope")
@@ -188,7 +202,10 @@ def _recover(project, journal, config, request):
     # A paused job may finish entirely from receipts. Only a retry needs a new call up front.
     if request.decision == "retry" and job.calls >= job.options.max_calls and not request.max_calls:
         raise DomainError("BUDGET_EXHAUSTED", "Raise the budget before retrying")
-    return journal.resume(job.id, retry_unknown=request.decision == "retry", max_calls=request.max_calls)
+    return journal.resume(
+        job.id, retry_unknown=request.decision == "retry", max_calls=request.max_calls,
+        recheck_target=recheck_target,
+    )
 
 
 def _start(project, journal, config, request):
@@ -204,6 +221,8 @@ def _start(project, journal, config, request):
         else None,
         vision_service=request.vision_service,
         visual_service=request.visual_service,
+        allow_recheck=request.allow_recheck,
+        recheck_service=request.recheck_service,
         local_only=not request.allow_cloud,
         **request.model_dump(exclude={"action", "traditional", "reviewed", "queue"}),
         reviewed=request.reviewed,
@@ -339,6 +358,14 @@ def desk_router(store: Store, execution: WebExecution | None):
         project = store.project(project_id)
         return saved_transcript(project, project.page(page_id))
 
+    @router.get("/pages/{page_id}/ocr-review", response_model=OCRReview)
+    def pending_ocr(project_id: Id, page_id: Id):
+        return review_page(store.project(project_id), page_id)
+
+    @router.post("/pages/{page_id}/ocr-review", response_model=EditResult)
+    def resolve_ocr(project_id: Id, page_id: Id, body: ResolveOCR):
+        return store.edit(project_id, body, "ocr_review", page_id)
+
     @router.post("/jobs/{job_id}/apply/{page_id}")
     def apply_variant(project_id: str, job_id: Id, page_id: Id, body: ApplyVariant):
         project = store.project(project_id)
@@ -394,7 +421,7 @@ def desk_router(store: Store, execution: WebExecution | None):
     def download(project_id: str):
         return Download(store.project(project_id))
 
-    @router.post("/pages/{page_id}/region-ocr")
+    @router.post("/pages/{page_id}/region-ocr", response_model=RegionReading)
     def region_ocr(project_id: str, page_id: str, body: RegionOCR):
         from .hayai import read_crop
 
@@ -405,8 +432,11 @@ def desk_router(store: Store, execution: WebExecution | None):
             if snap.snapshot_cursor != body.expected_cursor:
                 raise DomainError("EDIT_CONFLICT", "Refresh this page")
             check_region(body.bounds, page)
+            review = None
             with working(project, page.source) as source, source.crop(body.bounds) as crop:
-                if body.ocr == "hayai":
+                if body.ocr == "hayai" and body.review:
+                    text, review = region_reading(page, crop, body.bounds, snap.project.source_language)
+                elif body.ocr == "hayai":
                     text = read_crop(crop).strip()
                 else:
                     detected = local_ocr.recognize(crop, snap.project.source_language, for_layout=False)
@@ -418,7 +448,7 @@ def desk_router(store: Store, execution: WebExecution | None):
                 raise DomainError("EDIT_CONFLICT", "Page changed during region recognition")
             if len(text) > 16384:
                 raise DomainError("OCR_LIMIT", "Region text too long", 422)
-            return {"text": text}
+            return RegionReading(text=text, review=review)
 
     @router.post("/pages/{page_id}/ocr", response_model=Transcript)
     def preview_ocr(project_id: str, page_id: str, body: PreviewRequest):
@@ -488,6 +518,9 @@ def desk_router(store: Store, execution: WebExecution | None):
                 and body.max_calls == 1
             ):
                 raise DomainError("OPTIONS_REQUIRED", "Choose exactly one mark for text translation")
+        if body.ocr_recheck and (not execution or body.queue):
+            raise DomainError("OPTIONS_REQUIRED", "A managed single volume is required for preflight", 422)
+        remote_preflight = body.ocr_recheck and body.ocr_recheck.provider == "cloud"
         fallback = bool(body.language and body.language.ocr_fallback)
         if fallback and (
             not execution or body.region_id or body.mark_id or body.action not in {"run", "replan"}
@@ -499,7 +532,9 @@ def desk_router(store: Store, execution: WebExecution | None):
             if not body.allow_cloud or not body.allow_images or body.reviewed or not body.vision_service:
                 raise DomainError("CLOUD_DISABLED", "Image recognition requires a confirmed provider", 403)
             body.vision_service.check()
-        elif body.vision_service or (body.traditional and body.allow_images and not body.visual_service):
+        elif body.vision_service or (
+            body.traditional and body.allow_images and not body.visual_service and not remote_preflight
+        ):
             raise DomainError("VALIDATION_ERROR", "Unexpected image service", 422)
         if body.visual_service and not (
             body.allow_images and body.allow_cloud and (not body.traditional or body.traditional.visual_check)

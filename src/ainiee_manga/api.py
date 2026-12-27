@@ -19,6 +19,7 @@ from starlette.exceptions import HTTPException
 from . import __version__, charspot, hayai, local_ocr, vision_models
 from .assets import FORMATS, MAX_PAGE_PIXELS, MAX_UPLOAD_BYTES, upload_asset, verified_blob
 from .desk import WebExecution, desk_router
+from . import ocr_recheck
 from .errors import DomainError, validation_issues
 from .jobs import Cancellation, JobDetails, Journal
 from .models import (
@@ -139,6 +140,7 @@ def create_app(data_dir: Path, token: str, *, execution: WebExecution | None = N
         enabled = has_local and hayai.available()
         precision = hayai.selection().precision if enabled else None
         return Capabilities(
+            ocr_recheck=ocr_recheck.capability() if execution and has_local else None,
             ocr_fallback=bool(execution and has_local and vision_models.vision_ocr_fallback_enabled()),
             stages={
                 **{name: local for name in ("detect", "mask", "inpaint")},
@@ -159,7 +161,7 @@ def create_app(data_dir: Path, token: str, *, execution: WebExecution | None = N
                     else {"status": "disconnected", "reason_key": "capabilities.local_cli_only"}
                     for name in ("ocr", "translate", "render")
                 },
-                **{name: {"status": "ready"} for name in ("import", "script", "review")},
+                **{name: {"status": "ready"} for name in ("import", "script", "review", "ocr_review")},
             },
             export_formats=["png", "cbz"],
             export_transports=["local_cli", "download"],

@@ -5,7 +5,7 @@ import json
 from pydantic import Field, model_validator, ValidationError
 from .errors import DomainError
 from .models import Model, Line, Nonempty, Id
-from .planning import Transcript, validate_positions
+from .planning import Transcript, digest, validate_positions
 
 Stage = Literal[
     "run", "ocr", "translate", "bilingual", "review", "compare", "audit", "fix", "extract", "render"
@@ -56,38 +56,50 @@ class LanguagePlan(Model):
 
 
 def from_script(page):
+    lines = []
+    for it in page.script.items:
+        line = Line.model_validate(it.model_dump(include=set(Line.model_fields)))
+        line._ocr_decision = "keep" if it.keep_original else it._ocr_decision
+        lines.append(line)
     return Transcript(
         page_id=page.id,
         source_sha256=page.source.content_hash,
         page_summary=page.script.page_summary,
-        items=[
-            Line.model_validate(it.model_dump(include=set(Line.model_fields))) for it in page.script.items
-        ],
+        items=lines,
     )
+
+
+def recognition_receipt(conn, page):
+    """Reuse attempts are receipts, never the source of truth for an undoable OCR decision."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone():
+        return None
+    for row in conn.execute(
+        "SELECT job_id,fingerprint,result FROM attempts WHERE page_id=? AND stage='recognize' "
+        "AND status='done' ORDER BY seq DESC", (page.id,)
+    ):
+        try:
+            data = Transcript.model_validate_json(row["result"])
+        except ValidationError:
+            raise DomainError("TRANSCRIPT_INVALID", "Saved OCR is invalid. Refresh recognition.", 422) from None
+        if data.page_id != page.id or data.source_sha256 != page.source.content_hash:
+            raise DomainError("TRANSCRIPT_INVALID", "Source changed. Refresh recognition.", 422)
+        validate_positions(data.items, page.size)
+        if len({line.item_id for line in data.items}) != len(data.items):
+            raise DomainError("TRANSCRIPT_INVALID", "Duplicate recognition IDs", 422)
+        if row["fingerprint"] != digest(["reuse", data.model_dump()]):
+            return row["job_id"], row["fingerprint"], data
+    return None
 
 
 def saved_transcript(project, page, *, prefer_cache=False):
     if page.script and not prefer_cache:
         return from_script(page)
     with project.connect() as conn:
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone():
-            row = conn.execute(
-                "SELECT result FROM attempts WHERE page_id=? AND stage='recognize' AND status='done' ORDER BY seq DESC LIMIT 1",
-                (page.id,),
-            ).fetchone()
-            if row:
-                try:
-                    data = Transcript.model_validate_json(row[0])
-                except ValidationError:
-                    raise DomainError(
-                        "TRANSCRIPT_INVALID", "Saved OCR is invalid. Refresh recognition.", 422
-                    ) from None
-                if data.page_id != page.id or data.source_sha256 != page.source.content_hash:
-                    raise DomainError("TRANSCRIPT_INVALID", "Source changed. Refresh recognition.", 422)
-                validate_positions(data.items, page.size)
-                if len({line.item_id for line in data.items}) != len(data.items):
-                    raise DomainError("TRANSCRIPT_INVALID", "Duplicate recognition IDs", 422)
-                return data
+        if receipt := recognition_receipt(conn, page):
+            from .ocr_decisions import restore_transcript
+
+            _, fingerprint, data = receipt
+            return restore_transcript(conn, page, fingerprint, data)
     return from_script(page) if page.script else None
 
 
@@ -117,8 +129,11 @@ def preferences(project):
 
 
 def language_status(project, snapshot=None):
+    from .ocr_decisions import resolved_items
+
     snapshot = snapshot or project.bootstrap(project.project_id)
     with project.connect() as conn:
+        resolved = resolved_items(conn, snapshot.pages)
         available = set()
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='attempts'").fetchone():
             available = {
@@ -131,6 +146,7 @@ def language_status(project, snapshot=None):
         **preferences(project),
         revision=snapshot.project.revision,
         recognized=[p.id for p in snapshot.pages if p.script or p.id in available],
+        **({"ocr_resolved": resolved} if resolved else {}),
     )
 
 
@@ -175,14 +191,15 @@ def evidence(project, metadata, plan, volume):
 
 def references(history, transcript):
     """Select related lines including short names and recurring speakers, with a bounded prompt."""
-    from .planning import digest
+    from .margins import confirmed_source
     from unicodedata import normalize
 
     def key(text):
         return normalize("NFKC", text).strip().casefold()
 
-    terms = {key(i.source_text) for i in transcript.items}
-    actors = {key(i.speaker) for i in transcript.items if i.speaker}
+    lines = [item for item in transcript.items if confirmed_source(item)]
+    terms = {key(i.source_text) for i in lines}
+    actors = {key(i.speaker) for i in lines if i.speaker}
 
     def grams(text):
         return {text[i : i + 2] for i in range(len(text) - 1)}
@@ -204,7 +221,7 @@ def references(history, transcript):
                 + 12 * same
                 + min(10, overlap)
                 + 5 * it.locked
-                + 8 * bool(it.addressee and any(it.addressee == line.addressee for line in transcript.items))
+                + 8 * bool(it.addressee and any(it.addressee == line.addressee for line in lines))
             )
             pair = [it.speaker, it.source_text[:250], it.target_text[:250], it.tone[:100], it.addressee]
             ranked[digest(pair)] = (rank, pair)
@@ -220,6 +237,7 @@ def usage(attempts, plan):
         slot = {
             "recognize": "ocr",
             "ocr_crop": "ocr",
+            "ocr_recheck": "recheck",
             "bilingual": "ocr",
             "proofread": "visual",
             "review": "review",

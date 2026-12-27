@@ -7,8 +7,9 @@ import os
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Literal
 
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 
+from . import ocr_recheck as recheck
 from .errors import DomainError
 from .models import FailureInfo, Digest, Id, JobState, JobSummary, Model, Nonempty, LetteringOptions
 from .planning import Transcript
@@ -48,6 +49,8 @@ class Traditional(Model):
 
 
 class Options(Model):
+    ocr_recheck: recheck.RecheckPlan | None = Field(default=None, exclude_if=lambda v: v is None)
+    recheck_target: Digest | None = Field(default=None, exclude_if=lambda v: v is None)
     language: LanguagePlan | None = Field(default=None, exclude_if=lambda v: v is None)
     region_id: Id | None = Field(default=None, exclude_if=lambda v: v is None)
     region_revision: int | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -103,6 +106,7 @@ class Cancellation(Model):
 
 
 class Job(Model):
+    _recheck_grant: str | None = PrivateAttr(default=None)
     delivery_error: str | None = Field(default=None, exclude_if=lambda v: v is None)
     source_checks: dict[Id, dict] = Field(default_factory=dict, exclude_if=lambda v: not v)
     page_revisions: dict[Id, int] = Field(default_factory=dict, exclude_if=lambda v: not v)
@@ -383,9 +387,12 @@ class Journal:
             self._save(conn, job)
         return job
 
-    def resume(self, job_id: str, *, retry_unknown=False, max_calls=None) -> Job:
+    def resume(self, job_id: str, *, retry_unknown=False, max_calls=None, recheck_target=None) -> Job:
         with self.project.connect(write=True) as conn:
             job = self._read(conn, job_id)
+            if recheck_target != job.options.recheck_target or bool(job.options.ocr_recheck) != bool(recheck_target):
+                raise DomainError("RECHECK_CHANGED", "Reconfirm the OCR preflight before resuming")
+            job._recheck_grant = recheck_target
             if job.status in FINISHED or job.status == "terminated" or _request(conn, job_id) == 3:
                 raise DomainError("JOB_FINISHED", "This job cannot be resumed")
             if max_calls is not None:
@@ -463,17 +470,50 @@ class Journal:
         # Local work has no ambiguous billing window and consumes no provider calls.
         stamp = now()
         with self.project.connect(write=True) as conn:
+            review = job.source_checks.get(job.page_id, {}).get("ocr_review")
+            if review and review.get("project_id"):
+                page = self.project._page(conn, job.page_id)
+                if (
+                    page.revision != review["revision"] or page.source.content_hash != review["source_hash"]
+                    or review["project_id"] != self.project.project_id or review["job_id"] != job.id
+                    or review["fingerprint"] != fingerprint or review["page_id"] != job.page_id
+                    or page.source.working_hash != review["working_hash"]
+                ):
+                    raise DomainError("EDIT_CONFLICT", "Page changed before saving recognition")
             conn.execute(
                 """INSERT INTO attempts(job_id,page_id,stage,fingerprint,status,result,started,finished)
                    VALUES (?,?,'recognize',?,'done',?,?,?)""",
                 (job.id, job.page_id, fingerprint, encode(result), stamp, stamp),
             )
-            if job.source_checks.get(job.page_id, {}).get("ocr_review"):
+            if review:
                 self._save(conn, job)
 
     def begin(self, job: Job, stage: str, fingerprint: str) -> int:
         with self.project.connect(write=True) as conn:
             _check_control(conn, job.id)
+            if stage == recheck.STAGE:
+                saved = self._read(conn, job.id)
+                if (saved.calls != job.calls or saved.options != job.options or saved.page_id != job.page_id
+                        or job.status != "running" or saved.status != "running" or job.page_id not in job.pages):
+                    raise DomainError("RECEIPT_CONFLICT", "Refresh the current attempt")
+                pending = conn.execute(
+                    "SELECT 1 FROM attempts WHERE status IN (?,?) LIMIT 1", UNRESOLVED
+                ).fetchone()
+                if pending:
+                    raise DomainError("OUTCOME_UNKNOWN", "Resolve the previous attempt before rechecking")
+                budget = recheck.allowance(conn, job)
+                if not budget.remaining:
+                    raise DomainError("BUDGET_EXHAUSTED", "No OCR allowance left")
+                prior = conn.execute(
+                    "SELECT status FROM attempts WHERE job_id=? AND page_id=? AND stage=? AND fingerprint=?",
+                    (job.id, job.page_id, stage, fingerprint),
+                ).fetchall()
+                if any(row[0] in ("done", "skipped") for row in prior):
+                    raise DomainError("RECEIPT_CONFLICT", "Review the previous OCR attempt")
+                counts = job.source_checks.get(job.page_id, {}).get("ocr_review", {}).get("counts")
+                if counts is None or job.page_id in job.results:
+                    raise DomainError("RECEIPT_CONFLICT", "No pending local review for this page")
+                counts.update(review_requests=budget.requests + 1, review_retries=budget.retries + bool(prior))
             if job.calls >= job.options.max_calls:
                 raise DomainError("BUDGET_EXHAUSTED", "Stage call budget reached")
             job.calls += 1

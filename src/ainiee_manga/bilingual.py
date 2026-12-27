@@ -44,11 +44,14 @@ def parse_pairs(raw: str, size: Size):
 
 def recognize(run, page):
     from .assets import verified_blob
+    from .ocr_decisions import guard_refresh
     from .planning import digest
 
     opts = run.job.options
     if not run.provider or not opts.traditional or opts.traditional.ocr != "vision":
         raise DomainError("OPTIONS_REQUIRED", "Bilingual mode needs confirmed whole-page vision", 422)
+    if not page.script:
+        guard_refresh(run.project, page)
     guide = run.lang.advise("guide")
     key = digest(
         [

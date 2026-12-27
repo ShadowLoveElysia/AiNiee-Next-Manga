@@ -53,6 +53,11 @@ def bind_observations(page: Page, observed: VisionPage) -> Transcript:
     from .margins import marked
 
     validate_positions(observed.items, page.size)
+    if page._kept_unread:
+        from .quality import _intersection
+
+        if any(_intersection(line.approx_bbox, box) for line in observed.items for box in page._kept_unread.values()):
+            raise DomainError("SCRIPT_LOCK_CONFLICT", "Recognition overlaps a preserved unread region")
     prior = page.script.items if page.script else []
     known = {(item.source_text, item.approx_bbox): item.item_id for item in prior}
     lines = []
@@ -66,7 +71,7 @@ def bind_observations(page: Page, observed: VisionPage) -> Transcript:
             raise DomainError("OBSERVATION_DUPLICATE", "Duplicate text at the same location", 422)
         ids.add(item_id)
         lines.append(Line(item_id=item_id, **item.model_dump()))
-    if any(item.locked and item.item_id not in ids for item in prior):
+    if any((item.locked or item.keep_original or item._ocr_decision) and item.item_id not in ids for item in prior):
         raise DomainError("SCRIPT_LOCK_CONFLICT", "Recognition no longer aligns with locked items")
     return Transcript(
         page_id=page.id,

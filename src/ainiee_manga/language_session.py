@@ -4,7 +4,7 @@ from .assets import verify_page_source
 from .errors import DomainError
 from .host import HostTranslator
 from .language import evidence, from_script, references, saved_transcript
-from .margins import keep
+from .margins import confirmed_source, keep
 from .models import PageScript
 from .planning import HostScript, checked_translation, context_digest, digest
 
@@ -18,7 +18,7 @@ def translator(root, options, role="text", timeout=180):
 
 def commit(project, page, script, job_id):
     verify_page_source(project, page)
-    if script == page.script and not page.language_stale:
+    if page.script and script.model_dump() == page.script.model_dump() and not page.language_stale:
         return page
     request = HostScript(
         client_edit_id="script_" + digest([job_id, page.revision, script.model_dump()]),
@@ -102,12 +102,15 @@ class LanguageSession:
                 ][:8]
             )
         if not run.job.generated_memory:
-            summaries = [s.page_summary[:500] for s in sources[-6:] if s.page_summary]
+            summaries = [
+                s.page_summary[:500] for s in sources[-6:]
+                if s.page_summary and all(not i.is_mark and not i.keep_original for i in s.items)
+            ]
             roles = [
                 (i.speaker, i.addressee, i.tone)
                 for s in sources[-5:]
                 for i in s.items
-                if i.speaker or i.addressee
+                if (i.speaker or i.addressee) and not i.is_mark and not i.keep_original
             ]
             run.job.story = {
                 "story_summary": "\n".join(summaries),
@@ -118,7 +121,11 @@ class LanguageSession:
             run.host.memory = run.job.story
 
     def audit(self, script):
-        self.audit_result = self.advise("audit", [it.model_dump() for it in script.items])
+        items = [
+            it.model_dump() for it in script.items
+            if not it.keep_original and (it.mark_translated or (not it.is_mark and confirmed_source(it)))
+        ]
+        self.audit_result = self.advise("audit", items) if items else {"hits": [], "conflicts": []}
         if self.plan and self.plan.consistency:
             known = {i["item_id"] for i in self.audit_result["hits"]}
             for it in script.items:
@@ -175,7 +182,7 @@ class LanguageSession:
         transcript = saved_transcript(run.project, page)
         if not transcript:
             raise DomainError("TRANSCRIPT_NOT_FOUND", "Run recognition first", 422)
-        items = [i.model_dump() for i in transcript.items if not i.is_mark]
+        items = [i.model_dump() for i in transcript.items if confirmed_source(i)]
         if not items:
             return {"state": "no_text"}
         run._prepare_host()

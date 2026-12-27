@@ -38,6 +38,8 @@ def marked(item, size):
 
 def pending_review(item: Line):
     saved = isinstance(item, ScriptItem)
+    if getattr(item, "_ocr_decision", None):
+        return False
     if saved and item.mark_translated and not item.keep_original:
         return False
     return (
@@ -52,7 +54,15 @@ def keep(item, size):
     return item.keep_original or (marked(item, size) and not item.mark_translated)
 
 
-def separate(page, transcript):
+def confirmed_source(item):
+    if item._ocr_decision == "keep":
+        return False
+    if not item.is_mark and not _unconfirmed(item):
+        return True
+    return item._ocr_decision == "confirmed" and item.block_type != "sfx"
+
+
+def separate(page, transcript, *, confirmed=False):
     """Retain manually handled marks on subsequent recognition, without resubmitting their text."""
     kept = {}
     active = []
@@ -60,10 +70,22 @@ def separate(page, transcript):
     prior = {it.item_id: it for it in page.script.items} if page.script else {}
     for line in transcript.items:
         old = prior.get(line.item_id)
+        decision = (old or line)._ocr_decision
+        if decision and old and (
+            old.source_text != line.source_text or old.approx_bbox != line.approx_bbox
+        ):
+            raise DomainError("SCRIPT_LOCK_CONFLICT", "Reviewed source moved or changed")
+        if (
+            decision == "confirmed" and confirmed and confirmed_source(line)
+            and not (old and (old.locked or old.keep_original or old.mark_translated))
+            and not peripheral(line.approx_bbox, size, line.source_text)
+        ):
+            active.append(line)
+            continue
         if old and (
             old.locked
             or old.keep_original
-            or pending_review(old)
+            or pending_review(old) or decision
             or (old.mark_translated and not page.language_stale)
         ):
             if old.source_text != line.source_text or old.approx_bbox != line.approx_bbox:
@@ -71,11 +93,15 @@ def separate(page, transcript):
             kept[line.item_id] = old.model_copy(update={"reading_order": line.reading_order})
         elif marked(line, size) or (old and marked(old, size)):
             line = line.model_copy(update={"is_mark": True})
-            kept[line.item_id] = ScriptItem(**line.model_dump(), target_text=line.source_text)
+            kept[line.item_id] = ScriptItem(
+                **line.model_dump(), target_text=line.source_text, keep_original=decision == "keep"
+            )
         else:
             active.append(line)
+    submitted = {line.item_id for line in active}
     if any(
-        (it.locked or it.keep_original or pending_review(it)) and it.item_id not in kept
+        (it.locked or it.keep_original or pending_review(it) or it._ocr_decision)
+        and it.item_id not in kept and it.item_id not in submitted
         for it in prior.values()
     ):
         raise DomainError("SCRIPT_LOCK_CONFLICT", "Recognition no longer aligns with protected text")
@@ -84,8 +110,7 @@ def separate(page, transcript):
     ), kept
 
 
-def protect(original, result, items):
-    for item in items:
-        if keep(item, original.size):
-            with original.crop(item.approx_bbox) as patch:
-                result.paste(patch, item.approx_bbox)
+def protect(original, result, items, *, unread=()):
+    for box in [*(item.approx_bbox for item in items if keep(item, original.size)), *unread]:
+        with original.crop(box) as patch:
+            result.paste(patch, box)

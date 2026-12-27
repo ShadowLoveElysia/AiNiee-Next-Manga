@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal, get_args
 
-from pydantic import model_validator, BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import model_validator, BaseModel, ConfigDict, Field, PrivateAttr, StringConstraints
 
 MAX_IMPORT_PAGES = 2000
 
@@ -39,7 +39,14 @@ class Capability(Model):
     reason_key: str | None = None
 
 
+class RecheckCapability(Model):
+    model: Nonempty
+    max_per_page: int
+    preflight_only: Literal[True] = True
+
+
 class Capabilities(Model):
+    ocr_recheck: RecheckCapability | None = Field(default=None, exclude_if=lambda v: v is None)
     stages: dict[str, Capability]
     agent: dict[str, Capability]
     can_edit_languages: bool = True
@@ -117,11 +124,14 @@ class Observation(Model):
 
 class Line(Observation):
     item_id: Id
+    # Rehydrated from active local history. Clients and providers cannot assert this state.
+    _ocr_decision: Literal["keep", "confirmed"] | None = PrivateAttr(default=None)
 
 
 def check_region(box, page):
     from .errors import DomainError
     from .margins import marked
+    from .quality import _intersection
 
     size = page.size
     x, y, r, b = box
@@ -130,6 +140,8 @@ def check_region(box, page):
         or (r - x) * (b - y) > 8_000_000
     ):
         raise DomainError("SCRIPT_INVALID_BBOX", "Invalid page region", 422)
+    if any(_intersection(box, kept) for kept in page._kept_unread.values()):
+        raise DomainError("SCRIPT_LOCK_CONFLICT", "The region overlaps preserved artwork", 409)
     for item in page.script.items if page.script else ():
         left, t, right, bottom = item.approx_bbox
         if x < right and y < bottom and r > left and b > t:
@@ -204,6 +216,7 @@ class Candidate(LayerManifest):
 
 
 class Page(Model):
+    _kept_unread: dict[str, tuple[int, int, int, int]] = PrivateAttr(default_factory=dict)
     script: PageScript | None = None
     tracks_context: bool = False
     script_revision: Revision = 0

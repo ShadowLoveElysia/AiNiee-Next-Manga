@@ -371,12 +371,16 @@ def _usable_crop_text(text):
     return len(text) <= 160 and any(char.isalnum() for char in text)
 
 
+def review_crop_allowed(box, width, height):
+    x, y, right, bottom = box
+    return (0 <= x < right <= width and 0 <= y < bottom <= height
+            and (right - x) * (bottom - y) <= min(350_000, width * height // 3))
+
+
 def _review_text(image, box, read):
-    if read is None or box == (0, 0, image.width, image.height):
+    if read is None or not review_crop_allowed(box, image.width, image.height):
         return ""
     with image.crop(box) as crop:
-        if crop.width * crop.height > min(350_000, image.width * image.height // 3):
-            return ""
         text = read(crop).strip()
     return text if _usable_crop_text(text) else ""
 
@@ -400,6 +404,8 @@ def _split_block(plan, region, items, read_crop, remaining):
             reading_order=len(items) + 1, approx_bbox=row, source_text=value,
             block_type="other", tone=V6_REVIEW_TONE, is_mark=True,
         ))
+        if plan.cross:
+            plan.cross.bind(items[-1], row, "split", plan.instances, parent=region.bounds)
     plan.occupied.append(region.bounds)
     plan.counts["split_blocks"] += 1
     plan.record("split", region.bounds, region.bounds, region=region, lines=split)
@@ -468,7 +474,8 @@ def _v6_review_items(image, items, regions, read_crop, checkpoint, review_crop=N
             plan.counts["margin"] += 1
             continue
         tone = V6_REVIEW_TONE
-        if not _usable_crop_text(text):
+        fallback = not _usable_crop_text(text)
+        if fallback:
             # Newly admitted overlaps and SFX probes were never part of crop upload consent.
             if (art or not review_crop or box in plan.local_only
                     or any(highres._overlap(box, prior) for prior in layout + plan.occupied)):
@@ -495,6 +502,15 @@ def _v6_review_items(image, items, regions, read_crop, checkpoint, review_crop=N
         )
         plan.counts["sfx_kept" if art else "supplement_kept"] += 1
         plan.record("sfx" if art else "line", art or box, box, line=box, scale=2, layout=protected)
+        if plan.cross:
+            plan.cross.bind(item, box, "sfx" if art else "supplement", plan.instances, parent=art, fallback=fallback)
+        else:
+            from .planning import digest
+
+            plan.targets[digest([item.source_text, item.approx_bbox])] = dict(
+                owner=box, panel=highres.panel_for(plan.instances, box), kind="sfx" if art else "supplement",
+                parent=art, reads=[], fallback=fallback, source="rapidocr" if not read_crop else "draft",
+            )
         additions.append(item)
     return additions
 
@@ -623,6 +639,8 @@ def recognize(
             recovered = bool(text)
         if not text:
             if not effect:
+                if cross and not mark:
+                    cross.bind(None, detected, "narration" if lines else "dialogue", instances, rows=lines)
                 continue
             text = "画面字重叠" if effect[0] == "other" else "拟声词"
         if len(text) > 16384:
@@ -634,12 +652,15 @@ def recognize(
         artwork = review and for_layout and not mark and source_review.protected_art(image, region, text)
         mark = mark or credit or artwork or peripheral(box, image.size, text)
         kind = "narration" if lines or heading else "dialogue"
+        origin = "scene" if detected in scene_text else kind
         tone = "标题" if heading else "署名" if credit else "图案字" if artwork else ""
         if effect and effect[0] == "other":
+            origin = "scene"
             protected_effects.add(region_review.effect_remainder(box, effect[1], instances))
             box = effect[1]
             kind, tone, mark = "other", "画面字重叠", True
         elif effect:
+            origin = "sfx"
             kind, tone, mark = "sfx", "拟声词", True
         elif recovered or recropped:
             kind, tone, mark = "other", V6_VISION_REVIEW_TONE if recovered else "重裁待复核", True
@@ -649,6 +670,7 @@ def recognize(
         elif for_layout and japanese(language) and not mark:
             if region_review.impact(text, box, instances):
                 kind, tone, mark = "sfx", "拟声词", True
+                origin = "sfx"
         if plan:
             plan.occupied.append(detected)
         if region and not mark:
@@ -663,6 +685,8 @@ def recognize(
                 tone=tone,
             )
         )
+        if cross and mark:
+            cross.bind(items[-1], detected, origin, instances, rows=lines, fallback=recovered)
     if len(items) + len(protected_effects) > 1000:
         raise DomainError("OCR_LIMIT", "Too many protected regions", 422)
     for box in sorted(protected_effects):

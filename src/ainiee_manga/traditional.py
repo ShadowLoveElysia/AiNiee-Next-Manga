@@ -123,12 +123,13 @@ def compose_page(
     checks=None,
     lettering=None,
     capture=None,
+    unread=(),
 ):
     if plan is None:
         plan = {}
     from .layers import prepare, flatten
 
-    paper = prepare(original, items, checkpoint, checks=checks)
+    paper = prepare(original, items, checkpoint, checks=checks, unread=unread)
     if lettering:
         paper.lettering = lettering
     result, printed = flatten(paper, items, direction, checkpoint, plan, language=language, capture=capture)
@@ -300,8 +301,10 @@ def _compose_with_fallback(run, page, original, check):
     from .autocheck import PageChecks
     from .chinese import lettering_items
     from .margins import keep
+    from .ocr_decisions import unread_regions
 
     mode = run.job.options.traditional
+    unread = tuple(unread_regions(run.project, page).values())
     items = list(lettering_items(page.script.items, run.metadata, mode.lettering))
     skipped = {}
     while True:
@@ -319,6 +322,7 @@ def _compose_with_fallback(run, page, original, check):
                 checks=checks,
                 lettering=mode.lettering,
                 capture=archive,
+                unread=unread,
             )
         except DomainError as exc:
             if (

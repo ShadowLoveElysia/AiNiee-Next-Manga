@@ -25,6 +25,7 @@ class Paper:
     insets: dict = field(default_factory=dict)
     scenes: dict[str, scene_lettering.Row] = field(default_factory=dict)
     scene_rules: dict = field(default_factory=dict)
+    unread: tuple = ()
 
 
 def _note_area(clean, box):
@@ -97,7 +98,7 @@ def _saved_style(tile, original, item, support):
     return ink, em, not solid
 
 
-def prepare(original, items, checkpoint, *, plate=None, checks=None):
+def prepare(original, items, checkpoint, *, plate=None, checks=None, unread=()):
     from .traditional import _repair
 
     active = [item for item in items if not keep(item, original.size)]
@@ -180,7 +181,7 @@ def prepare(original, items, checkpoint, *, plate=None, checks=None):
                 orientation = "vertical" if b - y > r - x else "horizontal"
                 em = min(em or min(tile.size), round(min(tile.size) * 0.72))
             styles[item.item_id] = (ink, em, textured, orientation)
-    protect(original, clean, items)
+    protect(original, clean, items, unread=unread)
     # A small note touching the rim must not split the main dialogue's safe area.
     inside = [it for it in active if it.item_id not in notes and it.item_id not in scenes]
     outside = set(notes)
@@ -217,6 +218,7 @@ def prepare(original, items, checkpoint, *, plate=None, checks=None):
         insets=insets,
         scenes=scenes,
         scene_rules=scene_rules,
+        unread=unread,
     )
 
 
@@ -333,7 +335,7 @@ def lettering_layers(paper, items, direction, checkpoint, *, language=""):
     limits = _dialogue_sizes(paper, eligible, direction, checkpoint, language)
     occupied = Image.new("L", paper.clean.size)
     protected = [item.approx_bbox for item in items if item.item_id not in paper.styles]
-    for box in protected:
+    for box in (*protected, *paper.unread):
         occupied.paste(255, box)
     total = 0
     for item in items:

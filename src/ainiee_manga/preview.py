@@ -55,8 +55,10 @@ def _geometry(items, dims):
 
 def _paper(project, page, items, auto_repair=False):
     from .planning import digest
+    from .ocr_decisions import unread_regions
 
     dims = (page.size.width, page.size.height)
+    unread = tuple(unread_regions(project, page).values())
     geometry = _geometry(items, dims)
     plate_id = None
     if page.script and _geometry(page.script.items, dims) == geometry:
@@ -78,7 +80,7 @@ def _paper(project, page, items, auto_repair=False):
         (it.locked, bool(it.layout), it.block_type, it.source_text) if auto_repair or versions[0] else None
         for it in items
     ]
-    key = digest([page.source.id, geometry, versions, plate_id, auto_repair, editable])
+    key = digest([page.source.id, geometry, versions, plate_id, auto_repair, editable, unread])
     checks = PageChecks(dims, True, lambda: None) if auto_repair else None
     with _lock:
         cache_key = (project.root, key)
@@ -86,11 +88,9 @@ def _paper(project, page, items, auto_repair=False):
             with working(project, page.source) as image:
                 if plate_id:
                     with working(project, project.asset(plate_id)) as plate:
-                        paper = prepare(image, items, lambda: None, plate=plate)
-                elif checks:
-                    paper = prepare(image, items, lambda: None, checks=checks)
+                        paper = prepare(image, items, lambda: None, plate=plate, unread=unread)
                 else:
-                    paper = prepare(image, items, lambda: None)
+                    paper = prepare(image, items, lambda: None, checks=checks, unread=unread)
             if page.size.width * page.size.height > 16_000_000:
                 return key, replace(paper, checks=checks)
             _backgrounds[cache_key] = replace(paper, checks=None)

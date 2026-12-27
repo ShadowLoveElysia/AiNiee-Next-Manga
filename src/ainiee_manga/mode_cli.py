@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import get_args
 
 from .assets import ingest_asset, is_link
+from .ocr_recheck import authorize
 from .errors import DomainError
 from .jobs import Journal, Options, Traditional, exclusive, summaries
 from .planning import VisionPage, bind_observations, digest, stale_pages
@@ -79,6 +80,10 @@ def add_commands(project_command):
     )
     transcript.add_argument("job_id")
     transcript.add_argument("destination", type=Path)
+    queue = project_command("ocr-review", "write the local OCR review queue to a new JSON file", page=True)
+    queue.add_argument("destination", type=Path)
+    resolve = project_command("ocr-resolve", "apply one local ResolveOCR JSON decision", page=True)
+    resolve.add_argument("decision", type=Path)
     audit = project_command("audit", "check local pixels without an OCR request or adoption", page=True)
     audit.add_argument("candidate_id")
 
@@ -271,8 +276,11 @@ def start_run(project, journal, args):
         ):
             raise DomainError("CLOUD_DISABLED", "Review requires explicit image authorization", 403)
         visual.check()
+    recheck, recheck_target = authorize(args, mode=traditional, language=plan, total=args.max_calls)
     options = Options(
         language=plan,
+        ocr_recheck=recheck,
+        recheck_target=recheck_target,
         visual_target=digest([visual.url, visual.model]) if visual else None,
         traditional=traditional,
         region_id=region_id,
@@ -306,17 +314,19 @@ def start_run(project, journal, args):
         size = pages[0].size
         with read_mask(project, options.mask_id, (size.width, size.height)):
             pass
-    return journal.start(
+    job = journal.start(
         options,
         [page.id for page in pages],
         reviewed=reviewed,
         page_revisions={page.id: page.revision for page in pages}
-        if plan or options.replan or (traditional and traditional.workflow != "manual")
+        if plan or recheck or options.replan or (traditional and traditional.workflow != "manual")
         else None,
     )
+    job._recheck_grant = recheck_target
+    return job
 
 
-def _transcript(journal, args):
+def _write_source(journal, args):
     destination = args.destination
     if destination.suffix.lower() != ".json" or destination.resolve().is_relative_to(journal.project.root):
         raise DomainError("UNSAFE_PATH", "Choose a new JSON file outside this project", 422)
@@ -324,10 +334,15 @@ def _transcript(journal, args):
         raise DomainError("DESTINATION_EXISTS", "Choose a new transcript file")
     from .planning import Transcript
 
-    transcript = Transcript.model_validate(journal.transcript(args.job_id, args.page_id))
+    if args.command == "ocr-review":
+        from .ocr_decisions import review_page
+
+        data = review_page(journal.project, args.page_id)
+    else:
+        data = Transcript.model_validate(journal.transcript(args.job_id, args.page_id))
     with destination.open("x", encoding="utf-8") as output:
-        output.write(transcript.model_dump_json(indent=2) + "\n")
-    return {"page_id": transcript.page_id, "items": len(transcript.items)}
+        output.write(data.model_dump_json(indent=2) + "\n")
+    return {"page_id": data.page_id, "items": len(data.items)}
 
 
 def execute(project: ProjectStore, args):
@@ -343,8 +358,16 @@ def execute(project: ProjectStore, args):
     if args.command in {"cancel", "pause", "terminate"}:
         journal.control(args.job_id, args.command)
         return {"id": args.job_id, args.command + "_requested": True}
-    if args.command == "transcript":
-        return _transcript(journal, args)
+    if args.command in {"transcript", "ocr-review"}:
+        return _write_source(journal, args)
+    if args.command == "ocr-resolve":
+        from .ocr_decisions import ResolveOCR
+
+        path = args.decision
+        if not path.is_file() or is_link(path) or path.stat().st_size > 256 * 1024:
+            raise DomainError("SCRIPT_FILE_INVALID", "Expected a local OCR decision file", 422)
+        command = ResolveOCR.model_validate_json(path.read_bytes())
+        return project.edit(project.project_id, command, "ocr_review", args.page_id).model_dump()
     if args.command == "audit":
         return audit_candidate(project, args.page_id, args.candidate_id)
     if args.command == "run":
@@ -410,7 +433,13 @@ def execute(project: ProjectStore, args):
                     timeout=args.timeout,
                     service=getattr(args, "vision_service", None),
                 )
-            job = journal.resume(args.job_id, retry_unknown=args.retry_unknown, max_calls=args.max_calls)
+            _, target = authorize(
+                args, mode=old.options.traditional, language=old.options.language,
+                total=old.options.max_calls, previous=old.options,
+            )
+            job = journal.resume(
+                args.job_id, retry_unknown=args.retry_unknown, max_calls=args.max_calls, recheck_target=target
+            )
         pipeline = Pipeline(
             project,
             job,

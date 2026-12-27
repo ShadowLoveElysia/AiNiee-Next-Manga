@@ -60,6 +60,8 @@ def _choose(page, result, reports, stale):
 
 
 def report_for(project, job_id):
+    from .ocr_decisions import resolved_items
+
     journal = Journal(project)
     job = journal.get(job_id)
     if job.status not in FINISHED or job.options.until != "review":
@@ -72,10 +74,21 @@ def report_for(project, job_id):
         reports.setdefault(entry["page_id"], []).append(entry)
     names = _source_names(project)
     stale = stale_pages(snapshot.pages)
+    with project.connect() as conn:
+        resolved = resolved_items(conn, snapshot.pages)
     rows, assets = [], {}
     for number, page in enumerate(snapshot.pages, 1):
         result = job.results.get(page.id, {})
         history = reports.get(page.id, [])
+        reviewed = set(resolved.get(page.id, ()))
+        if result.get("uncertain") and reviewed.issuperset(result["uncertain"]):
+            issues = [reason for reason in result.get("issues", []) if reason != "uncertain_ocr"]
+            result = {**result, "issues": issues}
+            if (
+                not issues and not result.get("candidate_id") and not history and page.script
+                and all(i.keep_original for i in page.script.items)
+            ):
+                result.update(state="preserved", script_hash=page.script_hash)
         asset, state, issues, candidate = _choose(page, result, history, page.id in stale)
         checked = next(
             (
@@ -89,6 +102,11 @@ def report_for(project, job_id):
             {},
         )
         suspects = checked.get("item_issues", {}) if state in {"original", "warning"} else {}
+        if reviewed:
+            suspects = {
+                key: remaining for key, codes in suspects.items()
+                if (remaining := [code for code in codes if code != "uncertain_ocr" or key not in reviewed])
+            }
         if page.script and "uncertain_ocr" in issues:
             for item in page.script.items:
                 if pending_review(item):

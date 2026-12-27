@@ -484,6 +484,8 @@ def recover_notes(image, language, observed, instances, checkpoint, *, cross=Non
                         is_mark=pending, block_type="other" if pending else "dialogue",
                     )
                 )
+                if pending:
+                    cross.bind(extra[-1], box, "note", instances)
                 occupied.append(box)
     if not extra:
         return observed

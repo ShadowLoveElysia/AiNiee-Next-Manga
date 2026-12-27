@@ -172,6 +172,38 @@ def _keys(units):
     return keys
 
 
+def _display_keys(units, keys):
+    # Compare ASCII widths only after glyph grouping. Literal content remains exact.
+    return [
+        key if unit.literal else key.translate(_ASCII_WIDTH)
+        for unit, key in zip(units, keys, strict=True)
+    ]
+
+
+def display_spans(primary, alignment):
+    """Project both sides of a unique diff onto the exact normalized strings shown for adoption."""
+    differences = alignment["differences"]
+    if not 0 < len(differences) <= 128 or any(d["scope"] != "glyph" for d in differences):
+        return None
+    offsets = {}
+    offset = 0
+    for unit in _units(primary):
+        offsets[unit.start] = offset
+        offset += len(unit.text)
+        offsets[unit.end] = offset
+    secondary = {tuple(g["raw"]): tuple(g["normalized"]) for g in alignment["groups"]}
+    left = []
+    right = []
+    for difference in differences:
+        a, b = difference["primary"]
+        span = secondary.get(tuple(difference["secondary"]))
+        if a not in offsets or b not in offsets or not span:
+            return None
+        left.append((offsets[a], offsets[b]))
+        right.append(span)
+    return left, right
+
+
 def compare(primary: str, secondary: str, glyphs: list[dict], page_box: Box) -> dict:
     """Align raw OCR readings. Positions are half-open code point ranges, never token indices."""
     first = list(_units(primary))
@@ -182,6 +214,7 @@ def compare(primary: str, secondary: str, glyphs: list[dict], page_box: Box) -> 
     differences = []
     result = dict(
         equivalent=data is not None and left == right,
+        same_display=data is not None and _display_keys(first, left) == _display_keys(second, right),
         groups=groups,
         raw_to_group=reverse,
         glyph_to_groups=by_glyph,
