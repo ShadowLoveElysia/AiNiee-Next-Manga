@@ -130,22 +130,27 @@ def create_app(data_dir: Path, token: str, *, execution: WebExecution | None = N
     @app.get("/v1/capabilities", response_model=Capabilities)
     def capabilities():
         unavailable = {"status": "unsupported", "reason_key": "capabilities.not_implemented"}
-        local = {"status": "ready"} if local_ocr.available() else unavailable
+        has_local = local_ocr.available()
+        local = {"status": "ready"} if has_local else unavailable
         try:
             highres = local if vision_models._model(vision_models.HIGHRES) else unavailable
         except DomainError:
             highres = {"status": "unsupported", "reason_key": "errors.model_invalid"}
+        enabled = has_local and hayai.available()
+        precision = hayai.selection().precision if enabled else None
         return Capabilities(
-            ocr_fallback=bool(execution and local_ocr.available() and vision_models.vision_ocr_fallback_enabled()),
+            ocr_fallback=bool(execution and has_local and vision_models.vision_ocr_fallback_enabled()),
             stages={
                 **{name: local for name in ("detect", "mask", "inpaint")},
                 vision_models.HIGHRES: highres,
                 "traditional": {"status": "ready"},
-                "hayai": {
-                    "status": "ready" if local_ocr.available() and hayai.available() else "unsupported"
+                "hayai": {"status": "ready" if enabled else "unsupported"},
+                **{
+                    f"hayai-{key}": {"status": "ready" if key == precision else "unsupported"}
+                    for key in hayai.PRECISIONS
                 },
                 "vision_ocr": {"status": "ready" if execution else "disconnected"},
-                "local_ocr": {"status": "ready"} if local_ocr.available() else {"status": "unsupported"},
+                "local_ocr": {"status": "ready"} if has_local else {"status": "unsupported"},
                 "host_text": {"status": "ready" if execution else "disconnected"},
                 **{
                     name: {"status": "ready"}

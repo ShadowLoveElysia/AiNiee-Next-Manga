@@ -441,6 +441,7 @@ def desk_router(store: Store, execution: WebExecution | None):
                     detect_blocks=body.ocr == "hayai",
                     read_crop=read_crop if body.ocr == "hayai" else None,
                     edge=information.edge_page(snapshot.project, page_id),
+                    supplement=True,
                 )
             if (
                 project.page(page_id).revision != page.revision

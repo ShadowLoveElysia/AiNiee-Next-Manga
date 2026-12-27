@@ -10,8 +10,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from zipfile import ZipFile
 
+from PIL import Image, ImageChops
+
 from .assets import is_link, verified_blob
 from .errors import DomainError
+from .margins import keep
 from .models import Bootstrap
 from .planning import stale_pages
 from .review import export_asset_id
@@ -45,9 +48,27 @@ def _pages(
         asset = project.asset(export_asset_id(page) if selected is None else selected[page.id])
         if asset.project_id != project.project_id or asset.display_size != page.size:
             raise DomainError("ASSET_MISMATCH", "Export asset does not match the page", 422)
-        yield f"{index:0{width}d}.png", verified_blob(project.root, asset.working_hash)
+        path = verified_blob(project.root, asset.working_hash)
+        if page.script and asset.id != page.source.id:
+            size = (page.size.width, page.size.height)
+            protected = [it.approx_bbox for it in page.script.items if keep(it, size)]
+            if protected:
+                _check_protected_pixels(page, verified_blob(project.root, page.source.working_hash), path, protected)
+        yield f"{index:0{width}d}.png", path
     if project.metadata().revision != snapshot.project.revision:
         raise DomainError("EDIT_CONFLICT", "Project changed while exporting. Review and retry")
+
+
+def _check_protected_pixels(page, source, path, protected):
+    # A candidate from an older worker or a manual import may predate the protection checks.
+    with Image.open(source, formats=["PNG"]) as original, Image.open(path, formats=["PNG"]) as candidate:
+        for box in protected:
+            with original.crop(box) as before, candidate.crop(box) as after:
+                with ImageChops.difference(before, after) as delta:
+                    if delta.getbbox(alpha_only=False):
+                        raise DomainError(
+                            "PAGE_NEEDS_REVIEW", "Protected artwork changed", details={"page_id": page.id}
+                        )
 
 
 def _write_cbz(target: Path, pages: Iterator[tuple[str, Path]]) -> None:

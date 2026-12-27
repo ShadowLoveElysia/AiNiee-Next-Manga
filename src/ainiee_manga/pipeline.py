@@ -4,7 +4,7 @@ from collections.abc import Callable
 from pathlib import Path
 from time import sleep
 
-from .assets import verified_blob
+from .assets import verified_blob, verify_page_source
 from .autocheck import OCR_ERRORS, VolumeMemory, discard_duplicate_marks, verify_source
 from .errors import DomainError
 from .host import HostTranslator
@@ -20,7 +20,7 @@ from .planning import (
     context_stale,
     digest,
 )
-from .margins import separate, marked
+from .margins import separate, marked, pending_review
 from .providers import VISION_VERSION, CloudProvider, VisionService, require_credentials, vision_service
 from .rendering import render_page
 from .store import ProjectStore
@@ -168,6 +168,7 @@ class Pipeline:
             if saved is not None:
                 key = digest(["reuse", saved.model_dump()])
                 if self.job.page_id:
+                    verify_page_source(self.project, page)
                     self.journal.save_local_ocr(self.job, key, saved.model_dump())
                 return key, saved
             if self.lang.stage in REUSE_ONLY:
@@ -192,6 +193,7 @@ class Pipeline:
         def recognize():
             data = verified_blob(self.project.root, page.source.working_hash).read_bytes()
             observed = self.provider.recognize(data, page.size, self.metadata.source_language)
+            verify_page_source(self.project, page)
             return bind_observations(page, observed).model_dump()
 
         result = self.call("recognize", key, recognize)
@@ -232,7 +234,8 @@ class Pipeline:
         crosscheck = mode.auto_repair and not mode.sends_images and self.job.options.until == "review"
         key = digest(
             [
-                "local-ocr-v2",
+                "local-ocr-v4",
+                page.source.content_hash,
                 self.job.id,
                 page.id,
                 page.source.working_hash,
@@ -240,6 +243,8 @@ class Pipeline:
                 self.metadata.source_language,
                 mode.ocr,
                 recognition_revision(mode.ocr, edge=edge),
+                mode.auto_repair,
+                bool(self.lang.plan and self.lang.plan.ocr_fallback),
                 crosscheck,
                 self.job.options.recognition_target,
                 self.job.reviewed.model_dump() if self.job.reviewed else None,
@@ -260,6 +265,7 @@ class Pipeline:
                 self.journal.checkpoint(self.job)
 
             with working(self.project, page.source) as image:
+                evidence = {}
                 observed = local_ocr.recognize(
                     image,
                     self.metadata.source_language,
@@ -268,6 +274,7 @@ class Pipeline:
                     edge=edge,
                     review=crosscheck and mode.ocr == "hayai",
                     supplement=not mode.sends_images,
+                    evidence=evidence,
                     review_crop=self._read_crop if self.lang.plan and self.lang.plan.ocr_fallback else None,
                     read_crop={"hayai": hayai.read_crop, "cloud_ocr": self._read_crop}.get(
                         self.job.options.traditional.ocr
@@ -303,7 +310,11 @@ class Pipeline:
                         "recovered": max(0, len(observed.items) - count),
                     }
             transcript = bind_observations(page, observed)
+            if evidence:
+                # Crop decisions stay local and are never passed to the translation provider.
+                self.job.source_checks.setdefault(page.id, {})["ocr_review"] = evidence
         self.job.devices.update(device_snapshot())
+        verify_page_source(self.project, page)
         self.journal.save_local_ocr(self.job, key, transcript.model_dump())
         return key, transcript
 
@@ -350,8 +361,7 @@ class Pipeline:
             raise DomainError("EDIT_CONFLICT", "Region no longer matches this page")
         self._prepare_host()
         self._single_text(page, transcript)
-        if self.project.page(page.id).revision != page.revision:
-            raise DomainError("EDIT_CONFLICT", "Region changed during translation")
+        verify_page_source(self.project, page)
         return {"state": "region", "item_id": opts.region_id, **self.lang.audit_result}
 
     def _mark(self, page):
@@ -376,6 +386,7 @@ class Pipeline:
         script = page.script.model_copy(
             update={"items": [edited if i.item_id == item.item_id else i for i in page.script.items]}
         )
+        verify_page_source(self.project, page)
         self.project.edit(
             page.project_id,
             SetScript(script=script, expected_revision=page.revision, client_edit_id="mark_" + key),
@@ -385,9 +396,6 @@ class Pipeline:
         return {"state": "scripted", "item_id": item.item_id, **self.lang.audit_result}
 
     def _translate(self, page, transcript, previous, *, paired=None, propose=False):
-        for line in transcript.items:
-            if marked(line, (page.size.width, page.size.height)):
-                line.is_mark = True
         complete = transcript
         transcript, kept = separate(page, transcript)
         plan = self.job.options.language
@@ -404,7 +412,7 @@ class Pipeline:
             raise DomainError("EDIT_CONFLICT", "Unknown selected item")
         for line in transcript.items:
             old = prior.get(line.item_id)
-            if old and (old.locked or (selected and line.item_id not in selected)):
+            if old and selected and line.item_id not in selected:
                 kept[line.item_id] = old
         transcript = transcript.model_copy(
             update={"items": [i for i in transcript.items if i.item_id not in kept]}
@@ -473,19 +481,21 @@ class Pipeline:
         ):
             raise DomainError("HOST_ITEMS_INVALID", "Unexpected translation items")
         by_id.update(kept)
+        if kept:
+            # Verify host output against the exact metadata retained from the protected draft.
+            complete = complete.model_copy(update={"items": [
+                Line.model_validate(kept[i.item_id].model_dump(include=set(Line.model_fields)))
+                if i.item_id in kept else i
+                for i in complete.items
+            ]})
         script = script.model_copy(update={"items": [by_id[i.item_id] for i in complete.items]})
         script = checked_translation(page, complete, script, rules, previous)
-        from .local_ocr import V6_VISION_REVIEW_TONE, V6_REVIEW_TONE
-
         mode = self.job.options.traditional
         for line in script.items:
-            if line.tone == V6_VISION_REVIEW_TONE:
-                line.keep_original = True
-                line.tone = V6_REVIEW_TONE
             old = prior.get(line.item_id)
             if old and old.layout:
                 line.layout = old.layout
-            if mode and mode.direction != "auto" and not line.locked and not line.layout and not line.is_mark:
+            if mode and mode.direction != "auto" and not line.layout and line.item_id not in kept:
                 from .models import LayoutStyle
 
                 line.layout = LayoutStyle(direction=mode.direction)
@@ -524,9 +534,14 @@ class Pipeline:
             self.job.generated_memory = True
         return saved
 
+    @staticmethod
+    def _script_binding(page):
+        return digest([page.source.content_hash, page.source.working_hash, page.script_revision, page.script_hash])
+
     def _page(self, page: Page, result: dict):
         opts = self.job.options
         stage = self.lang.stage
+        refresh = opts.replan or bool(opts.language and opts.language.refresh_ocr)
         if opts.region_id:
             return self._region(page)
         if opts.mark_id:
@@ -537,8 +552,12 @@ class Pipeline:
             return self.lang.extract(page)
         if opts.until == "recognize":
             key, transcript = self._recognize(page)
+            verify_page_source(self.project, page)
+            prior = {it.item_id: it for it in page.script.items} if page.script else {}
+            pending = [it.item_id for it in transcript.items if pending_review(prior.get(it.item_id, it))]
             return {
                 "state": "recognized" if transcript.items else "needs_review",
+                **({"uncertain": pending, "issues": ["uncertain_ocr"]} if pending else {}),
                 "transcript": key,
                 "items": len(transcript.items),
             }
@@ -549,17 +568,27 @@ class Pipeline:
             raise DomainError("SCRIPT_NOT_FOUND", "Missing current script", 422)
         if (
             context_stale(page, previous)
-            and not opts.replan
+            and not refresh
             and stage not in {"translate", "fix", "bilingual"}
         ):
             raise DomainError("CONTEXT_STALE", "Use --replan to review changed context")
-        if page.active_page_final and not opts.redraw and not opts.replan and stage == "run":
+        if page.active_page_final and not opts.redraw and not refresh and stage == "run":
             if opts.traditional:
                 self.memory.observe(page)
             self.lang.observe(page)
+            if page.script and any(pending_review(item) for item in page.script.items):
+                return {
+                    "state": "needs_review", "candidate_id": page.active_page_final, "issues": ["uncertain_ocr"]
+                }
             return {"state": "accepted", "candidate_id": page.active_page_final}
         paired = None
-        if stage == "bilingual":
+        prepared = self.job.source_checks.get(page.id, {}).get("prepared")
+        if prepared:
+            if not page.script or prepared["binding"] != self._script_binding(page):
+                raise DomainError("EDIT_CONFLICT", "The prepared script no longer matches this page")
+            result.update(prepared["progress"])
+            transcript = None
+        elif stage == "bilingual":
             from .bilingual import recognize
 
             self.lang.context(page)
@@ -567,7 +596,7 @@ class Pipeline:
             result["uncertain"] = uncertain
         elif stage == "fix" and (not page.script or page.language_stale):
             raise DomainError("SCRIPT_NOT_FOUND", "No script to repair", 422)
-        elif stage in {"translate", "fix"} or not page.script or page.language_stale or opts.replan:
+        elif stage in {"translate", "fix"} or not page.script or page.language_stale or refresh:
             if not opts.traditional:
                 self._prepare_host()
             key, transcript = self._recognize(page)
@@ -580,10 +609,15 @@ class Pipeline:
             if evidence.get("recovered"):
                 result["recovered"] = evidence["recovered"]
             if not transcript.items:
-                if evidence.get("blank") and not page.script:
+                if evidence.get("blank") and not page.script and not evidence.get("ocr_review", {}).get("warnings"):
                     return {"state": "auto_blank", "page_revision": page.revision}
                 return {"state": "needs_review", "issues": ["confirm_no_text"]}
             page = self._translate(page, transcript, previous, paired=paired)
+            # Resume rendering from the committed script, even for an explicit OCR refresh.
+            self.job.source_checks.setdefault(page.id, {})["prepared"] = {
+                "binding": self._script_binding(page),
+                "progress": dict(result),
+            }
             self.job.page_revisions[page.id] = page.revision
             self.journal.save(self.job)
         elif opts.language and opts.traditional:
@@ -596,13 +630,10 @@ class Pipeline:
             outcome = render_traditional(self, page, self.memory.observe(page))
         else:
             outcome = render_page(self, page)
-        from .local_ocr import V6_REVIEW_TONE
-
-        pending_supplement = page.script and any(
-            item.tone == V6_REVIEW_TONE and (item.keep_original or (item.is_mark and not item.mark_translated))
-            for item in page.script.items
-        )
-        if result.get("uncertain") or pending_supplement:
+        pending = [it.item_id for it in page.script.items if pending_review(it)]
+        if pending:
+            result["uncertain"] = list(dict.fromkeys([*result.get("uncertain", []), *pending]))
+        if result.get("uncertain"):
             outcome.update(state="needs_review", qa_passed=False)
             issues = outcome.setdefault("issues", [])
             if "uncertain_ocr" not in issues:
@@ -642,8 +673,17 @@ class Pipeline:
                     if job.diagnostic:
                         result["diagnostic"] = job.diagnostic.model_dump(exclude_none=True)
                         job.diagnostic = None
+                review = job.source_checks.get(key, {}).get("ocr_review")
+                if review:
+                    result["ocr_counts"] = review["counts"]
+                    warnings = review.get("warnings")
+                    if warnings:
+                        result["issues"] = list(dict.fromkeys([*result.get("issues", []), *warnings]))
+                        if result["state"] not in {"recognized", "accepted"}:
+                            result.update(state="needs_review", qa_passed=False)
                 job.devices.update(device_snapshot())
                 job.page_revisions.pop(key, None)
+                job.source_checks.get(key, {}).pop("prepared", None)
                 job.results[key] = result
                 self.journal.save(job)
             self.journal.checkpoint(job)

@@ -7,6 +7,7 @@ from pathlib import Path
 from .errors import DomainError
 from .export import _output_path, _pages, _write_cbz
 from .jobs import FINISHED, Journal
+from .margins import pending_review
 from .planning import stale_pages
 from .review import _matches_script, export_asset_id
 from .storage import encode, publish_directory
@@ -23,7 +24,10 @@ def _source_names(project):
 def _choose(page, result, reports, stale):
     if not stale:
         try:
-            return export_asset_id(page), "approved", [], page.active_page_final
+            approved = export_asset_id(page)
+            if page.script and any(pending_review(item) for item in page.script.items):
+                return approved, "warning", ["uncertain_ocr"], page.active_page_final
+            return approved, "approved", [], page.active_page_final
         except DomainError as exc:
             if exc.code != "PAGE_NEEDS_REVIEW":
                 raise
@@ -85,6 +89,12 @@ def report_for(project, job_id):
             {},
         )
         suspects = checked.get("item_issues", {}) if state in {"original", "warning"} else {}
+        if page.script and "uncertain_ocr" in issues:
+            for item in page.script.items:
+                if pending_review(item):
+                    labels = suspects.setdefault(item.item_id, [])
+                    if "uncertain_ocr" not in labels:
+                        labels.append("uncertain_ocr")
         if (
             result.get("item_id")
             and page.script

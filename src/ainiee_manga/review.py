@@ -49,6 +49,7 @@ def _validated_script(page: Page, request: SetScript) -> PageScript:
             or original.target_text != replacement.target_text
             or original.layout != replacement.layout
             or original.approx_bbox != replacement.approx_bbox
+            or original.is_mark != replacement.is_mark
             or original.keep_original != replacement.keep_original
             or original.mark_translated != replacement.mark_translated
         ):

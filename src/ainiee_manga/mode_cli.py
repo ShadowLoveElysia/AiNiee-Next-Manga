@@ -92,6 +92,7 @@ def _selection(project, args):
     from .language import DRAFT_ONLY, REUSE_ONLY
 
     plan = getattr(args, "language", None)
+    refresh = args.replan or bool(plan and plan.refresh_ocr)
     selected = [page for page in snapshot.pages if not args.page_id or args.page_id == page.id]
     if not selected:
         raise DomainError("PAGE_NOT_FOUND", "No matching page in this project", 404)
@@ -100,8 +101,8 @@ def _selection(project, args):
         page
         for page in selected
         if page.text_presence != "none_confirmed"
-        and (args.replan or not page.script or page.language_stale or args.until == "recognize")
-        and (args.replan or args.until == "recognize" or not page.active_page_final)
+        and (refresh or not page.script or page.language_stale or args.until == "recognize")
+        and (refresh or args.until == "recognize" or not page.active_page_final)
     ]
     if plan and plan.stage in DRAFT_ONLY:
         planning = []
@@ -112,13 +113,12 @@ def _selection(project, args):
         for page in selected
         if page.text_presence != "none_confirmed"
         and args.until == "review"
-        and (args.redraw or args.replan or not page.active_page_final)
+        and (args.redraw or refresh or not page.active_page_final)
     ]
     needs_ocr = len(planning)
     if (
         plan
-        and not args.replan
-        and not plan.refresh_ocr
+        and not refresh
         and plan.stage not in REUSE_ONLY
         and plan.stage != "bilingual"
     ):

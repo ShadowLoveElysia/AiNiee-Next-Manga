@@ -18,9 +18,9 @@ def _contains_center(region, box):
     return x <= cx < r and y <= cy < b and (region.mask is None or region.mask.getpixel((cx - x, cy - y)) > 0)
 
 
-def _rows(lines, bounds):
+def _rows(lines, bounds, *, minimum=3):
     """Accept a stack only if it covers the block and no two rows compete for a baseline."""
-    if not 3 <= len(lines) <= 32:
+    if not minimum <= len(lines) <= 32:
         return ()
     lines = sorted(lines, key=lambda box: box[1])
     x, y, r, b = bounds

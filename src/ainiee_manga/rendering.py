@@ -9,8 +9,9 @@ from typing import TYPE_CHECKING
 
 from PIL import Image, ImageOps
 
-from .assets import ingest_asset, verified_blob
+from .assets import ingest_asset, verified_blob, verify_page_source
 from .errors import DomainError
+from .margins import keep, pending_review, protect
 from .models import AcceptCandidate, AddCandidate, Asset, LocalCandidate, Page, PageScript, SavedInk
 from .planning import VisionPage, digest
 from .providers import EDIT_VERSION, VISION_VERSION
@@ -120,8 +121,6 @@ def _tiles(run: Pipeline, page: Page, original, plan, index, feedback, info):
 
 
 def _render(run: Pipeline, page: Page, original, mask, index, feedback, info) -> Asset:
-    from .margins import keep, protect
-
     project = run.project
     items = page.script.items
     active = [it for it in items if not keep(it, original.size)]
@@ -172,22 +171,22 @@ class InkArchive:
 
 
 def _register(run: Pipeline, page: Page, asset: Asset, *, clean_plate: str | None = None, ink=()):
-    # A late render remains inspectable, but its original script binding prevents adoption.
-    current = run.project.page(page.id)
     edit_id = "candidate_" + digest(
-        [run.job.id, page.id, page.script_hash, page.script_revision, asset.id, current.revision]
+        [run.job.id, page.id, page.script_hash, page.script_revision, asset.id, page.revision]
     )
-    return _attach(run.project, page, asset, edit_id, clean_plate, expected=current.revision, ink=ink)
+    updated, candidate = _attach(run.project, page, asset, edit_id, clean_plate, ink=ink)
+    run.job.page_revisions[page.id] = updated.revision
+    run.journal.save(run.job)
+    return updated, candidate
 
 
-def _attach(project, page, asset, edit_id, clean_plate=None, *, expected=None, ink=()):
-    if expected is None:
-        expected = page.revision
+def _attach(project, page, asset, edit_id, clean_plate=None, *, ink=()):
+    verify_page_source(project, page)
     candidate_type = LocalCandidate if clean_plate else AddCandidate
     request = candidate_type(
         **({"clean_plate": clean_plate, "ink": ink} if clean_plate else {}),
         client_edit_id=edit_id,
-        expected_revision=expected,
+        expected_revision=page.revision,
         asset_id=asset.id,
         script_revision=page.script_revision,
         script_hash=page.script_hash,
@@ -198,7 +197,6 @@ def _attach(project, page, asset, edit_id, clean_plate=None, *, expected=None, i
         updated.script_hash != page.script_hash
         or updated.script_revision != page.script_revision
         or updated.revision != receipt.page_revision
-        or expected != page.revision
     ):
         raise DomainError("EDIT_CONFLICT", "Page changed while the image was being prepared")
     candidate = next(
@@ -233,6 +231,8 @@ def blend_candidates(project, page_id, base, overlay, mask_path, revision, edit_
         read_mask(project, mask_asset.id, original.size) as mask,
         compose(original, repaint, mask) as result,
     ):
+        with working(project, page.source) as source:
+            protect(source, result, page.script.items)
         asset = ingest_asset(project, BytesIO(_png(result)))
     key = edit_id or "blend_" + digest([page.id, revision, base, overlay, mask_asset.content_hash])
     updated, candidate = _attach(project, page, asset, key)
@@ -268,6 +268,8 @@ def render_page(run: Pipeline, page: Page) -> dict:
     feedback = []
     with ExitStack() as stack:
         original = stack.enter_context(working(run.project, page.source))
+        if all(keep(item, original.size) for item in page.script.items):
+            return {"state": "preserved", "script_hash": page.script_hash}
         mask = read_mask(run.project, opts.mask_id, original.size)
         if mask is not None:
             stack.enter_context(mask)
@@ -297,8 +299,9 @@ def render_page(run: Pipeline, page: Page) -> dict:
             if not report.passed:
                 feedback = report.issues
                 continue
-            if opts.accept_passed:
+            if opts.accept_passed and not any(pending_review(item) for item in page.script.items):
                 run.journal.checkpoint(run.job)
+                verify_page_source(run.project, page)
                 request = AcceptCandidate(
                     client_edit_id="accept_" + digest([run.job.id, candidate.id, page.revision]),
                     expected_revision=page.revision,

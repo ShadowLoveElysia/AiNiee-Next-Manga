@@ -14,14 +14,12 @@ from PIL import Image
 
 from .errors import DomainError
 from .models import Observation
-from .margins import peripheral
+from .margins import V6_REVIEW_TONE, V6_VISION_REVIEW_TONE, peripheral
 from .planning import VisionPage
 from .strips import iter_strips, plan_strips
 
 _LOCK = Lock()
 _recent = local()
-V6_REVIEW_TONE = "补检待复核"
-V6_VISION_REVIEW_TONE = "视觉补录待复核"
 
 
 def available() -> bool:
@@ -379,80 +377,119 @@ def _review_text(image, box, read):
     return text if _usable_crop_text(text) else ""
 
 
-def _v6_review_items(image, items, regions, read_crop, checkpoint, review_crop=None):
-    """Keep model-only detections out of automatic erasure until reviewed."""
-    from . import highres, ppocr_v6
-    from .information import _contains_center
+def _split_block(plan, region, items, read_crop, remaining):
     from .quality import _area
 
-    rows = ppocr_v6.lines(image, checkpoint) or []
+    split = plan.split_rows(region)
+    if not split or len(items) + len(split) + remaining > 1000 or _area(region.bounds) > 350_000:
+        return False
+    plan.counts["split_attempts"] += 1
+    try:
+        values = _read_rows(plan.image, split, read_crop, plan.checkpoint).splitlines()
+    except DomainError as exc:
+        plan.failed(exc)
+        return False
+    if len(values) != len(split) or not all(_usable_crop_text(value) for value in values):
+        return False
+    for row, value in zip(split, values, strict=True):
+        items.append(Observation(
+            reading_order=len(items) + 1, approx_bbox=row, source_text=value,
+            block_type="other", tone=V6_REVIEW_TONE, is_mark=True,
+        ))
+    plan.occupied.append(region.bounds)
+    plan.counts["split_blocks"] += 1
+    plan.record("split", region.bounds, region.bounds, region=region, lines=split)
+    return True
+
+
+def _supplement_text(image, box, read_crop):
+    with image.crop(box) as crop, crop.resize(
+        (crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS
+    ) as enlarged:
+        if read_crop:
+            return read_crop(enlarged).strip()
+        if enlarged.height > 1.8 * enlarged.width:
+            with enlarged.transpose(Image.Transpose.ROTATE_90) as token:
+                text, confidence = read_token(token)
+        else:
+            text, confidence = read_token(enlarged)
+        return text if confidence >= 0.65 else ""
+
+
+def _v6_review_items(image, items, regions, read_crop, checkpoint, review_crop=None, *, page_review=None):
+    """Keep local probes independent of cloud fallback and of automatic lettering."""
+    from . import highres
+    from .ocr_review import PageReview, MAX_SUPPLEMENTS, intersects_text, protected_bounds
+
+    plan = page_review or PageReview(image, regions, checkpoint)
     if review_crop is not None and read_crop is None:
-        known = {box for box, _, _ in rows}
-        rows.extend(row for row in _detected_lines(image, checkpoint, regions_only=True) if row[0] not in known)
-    if not rows:
+        try:
+            known = set(plan.quads)
+            plan.rows.extend(row for row in _detected_lines(image, checkpoint, regions_only=True)
+                             if row[0] not in known)
+        except DomainError as exc:
+            plan.failed(exc)
+    if not plan.rows:
         return []
     if regions is None:
-        regions = highres.detect(image, checkpoint)
-    existing = [item.approx_bbox for item in items]
-    bubbles = [region for region in regions or () if region.role == "bubble"]
-    protected = [region.bounds for region in regions or () if region.role == "sfx"]
+        try:
+            plan.instances = highres.detect(image, checkpoint) or ()
+        except DomainError as exc:
+            plan.failed(exc)
+            return []
+    if page_review is None:
+        plan.occupied = [item.approx_bbox for item in items]
     additions = []
-    attempts = 0
-    for box, _, _ in rows:
-        x, y, r, b = box
-        if min(r - x, b - y) < 7 or max(r - x, b - y) < 14 or _area(box) > 350_000:
-            continue
-        if any(_contains_center(bubble, box) for bubble in bubbles):
-            continue
-        if any(highres._overlap(box, art) for art in protected):
-            continue
-        if any(highres._overlap(box, prior) for prior in existing) or any(
-            highres._overlap(box, item.approx_bbox) * 2 >= min(_area(box), _area(item.approx_bbox))
-            for item in additions
-        ):
-            continue
-        if attempts == 64 or len(items) + len(additions) >= 1000:
+    layout = [item.approx_bbox for item in items]
+    for box, art in plan.candidates():
+        if plan.counts["supplement_reads"] >= MAX_SUPPLEMENTS or len(items) + len(additions) >= 1000:
+            plan.warn("ocr_review_limit")
             break
-        attempts += 1
+        if intersects_text(box, (item.approx_bbox for item in additions)):
+            plan.counts["duplicate"] += 1
+            continue
         if checkpoint:
             checkpoint()
-        text = ""
-        with image.crop(box) as crop, crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS) as enlarged:
-            try:
-                if read_crop:
-                    text = read_crop(enlarged).strip()
-                else:
-                    if enlarged.height > 1.8 * enlarged.width:
-                        with enlarged.transpose(Image.Transpose.ROTATE_90) as token:
-                            text, confidence = read_token(token)
-                    else:
-                        text, confidence = read_token(enlarged)
-                    if confidence < 0.65:
-                        text = ""
-            except DomainError as exc:
-                if exc.code != "OCR_FAILED":
-                    raise
-                text = ""
+        plan.counts["supplement_reads"] += 1
+        try:
+            text = _supplement_text(image, box, read_crop)
+        except DomainError as exc:
+            plan.failed(exc)
+            if exc.code != "OCR_FAILED":
+                break
+            text = ""
         if peripheral(box, image.size, text) or _margin_label(image, box, text):
+            plan.counts["margin"] += 1
             continue
-        recovered = False
+        tone = V6_REVIEW_TONE
         if not _usable_crop_text(text):
+            # Newly admitted overlaps and SFX probes were never part of crop upload consent.
+            if (art or not review_crop or box in plan.local_only
+                    or any(highres._overlap(box, prior) for prior in layout + plan.occupied)):
+                plan.counts["unread"] += 1
+                continue
             text = _review_text(image, box, review_crop)
             if not text or peripheral(box, image.size, text) or _margin_label(image, box, text):
+                plan.counts["unread"] += 1
                 continue
-            recovered = True
-        tone = V6_REVIEW_TONE
-        if recovered:
             from .repair import note_mask
 
             tone = V6_VISION_REVIEW_TONE
             mask = note_mask(image, box)
             if mask is not None:
                 with mask:
-                    if min(r - x, b - y) >= 9 and mask.getbbox() is not None:
+                    if min(box[2] - box[0], box[3] - box[1]) >= 9 and mask.getbbox() is not None:
                         tone = "手写"
-        additions.append(Observation(reading_order=len(items) + len(additions) + 1, approx_bbox=box,
-                                     source_text=text, is_mark=not recovered, block_type="other", tone=tone))
+        if art:
+            tone = "拟声待复核"
+        protected = protected_bounds(box, art) if art else box
+        item = Observation(
+            reading_order=len(items) + len(additions) + 1, approx_bbox=protected,
+            source_text=text, is_mark=True, block_type="sfx" if art else "other", tone=tone,
+        )
+        plan.counts["sfx_kept" if art else "supplement_kept"] += 1
+        plan.record("sfx" if art else "line", art or box, box, line=box, scale=2, layout=protected)
+        additions.append(item)
     return additions
 
 
@@ -468,6 +505,7 @@ def recognize(
     review: bool = False,
     supplement: bool = False,
     review_crop: Callable[[Image.Image], str] | None = None,
+    evidence: dict | None = None,
 ) -> VisionPage:
     from . import region_review, source_review
 
@@ -493,14 +531,26 @@ def recognize(
         region_map = {it.bounds: it for it in instances if it.role == "text"}
         if len(blocks) > 1000:
             raise DomainError("OCR_LIMIT", "Too many text regions", 422)
+    plan = None
+    if for_layout and supplement and (detect_blocks or read_crop is None):
+        from .ocr_review import PageReview
+
+        plan = PageReview(image, instances, checkpoint, evidence)
+        plan.associate(blocks)
+        plan.local_reader = detect_blocks and read_crop is not None
     observed_regions = {}
     protected_effects = set()
-    for box, text in blocks:
+    for index, (box, text) in enumerate(blocks):
+        detected = box
+        recropped = False
         text = scene_text.get(box, text)
         mark = peripheral(box, image.size, text) or _margin_label(image, box, text)
         region = region_map.get(box)
         effect = region_review.effect_overlap(region, instances) if for_layout else None
         lines = region.lines if region and not effect else ()
+        if plan and plan.local_reader and region and not (mark or effect or lines or text):
+            if _split_block(plan, region, items, read_crop, len(blocks) - index - 1):
+                continue
         if for_layout and not mark and not lines and not effect and box not in scene_text:
             box = _adjacent_punctuation(image, box)
         if lines and not mark:
@@ -518,6 +568,7 @@ def recognize(
             if box == (0, 0, image.width, image.height):
                 raise DomainError("OCR_LIMIT", "Full-page detection cannot be sent as a crop", 422)
             crop_box = box
+            body = box
             if detect_blocks:
                 # Only local recognition gets context pixels. Cloud crops retain the exact authorized box.
                 if for_layout:
@@ -543,8 +594,14 @@ def recognize(
                         if review_crop is None or exc.code != "OCR_FAILED":
                             raise
                         text = ""
+            if plan and plan.local_reader and not (mark or effect or lines) and body == box:
+                text, recropped = plan.reread(detected, crop_box, region, read_crop, text)
+                if recropped:
+                    box = plan.protected[detected]
+        recovered = False
         if not text and not mark and not effect and for_layout:
             text = _review_text(image, box, review_crop)
+            recovered = bool(text)
         if not text:
             if not effect:
                 continue
@@ -563,11 +620,15 @@ def recognize(
             protected_effects.add(region_review.effect_remainder(box, effect[1], instances))
             box = effect[1]
             kind, tone, mark = "other", "画面字重叠", True
-        elif effect and text == "拟声词":
+        elif effect:
             kind, tone, mark = "sfx", "拟声词", True
+        elif recovered or recropped:
+            kind, tone, mark = "other", V6_VISION_REVIEW_TONE if recovered else "重裁待复核", True
         elif for_layout and language.casefold() in source_review._JAPANESE and not mark:
-            if region_review.impact(text, box, instances, corroborated=bool(effect)):
+            if region_review.impact(text, box, instances):
                 kind, tone, mark = "sfx", "拟声词", True
+        if plan:
+            plan.occupied.append(detected)
         if region and not mark:
             observed_regions[box] = region
         items.append(
@@ -580,6 +641,8 @@ def recognize(
                 tone=tone,
             )
         )
+    if len(items) + len(protected_effects) > 1000:
+        raise DomainError("OCR_LIMIT", "Too many protected regions", 422)
     for box in sorted(protected_effects):
         if not any(item.is_mark and item.approx_bbox == box for item in items):
             items.append(
@@ -604,6 +667,10 @@ def recognize(
                 items[i] = item.model_copy(update={"approx_bbox": expanded})
         if region_map:
             items = region_review.extend_notes(image, items, instances, checkpoint)
-    if for_layout and supplement:
-        items.extend(_v6_review_items(image, items, instances, read_crop, checkpoint, review_crop))
+    if plan:
+        plan.occupied.extend(protected_effects)
+        additions = _v6_review_items(
+            image, items, instances, read_crop, checkpoint, review_crop, page_review=plan
+        )
+        items.extend(additions)
     return VisionPage(has_text=bool(items), items=items)

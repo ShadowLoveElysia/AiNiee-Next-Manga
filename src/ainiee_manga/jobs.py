@@ -468,6 +468,8 @@ class Journal:
                    VALUES (?,?,'recognize',?,'done',?,?,?)""",
                 (job.id, job.page_id, fingerprint, encode(result), stamp, stamp),
             )
+            if job.source_checks.get(job.page_id, {}).get("ocr_review"):
+                self._save(conn, job)
 
     def begin(self, job: Job, stage: str, fingerprint: str) -> int:
         with self.project.connect(write=True) as conn:

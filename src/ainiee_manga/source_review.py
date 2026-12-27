@@ -2,6 +2,7 @@
 
 import re
 from collections import Counter
+from statistics import median
 
 from PIL import Image, ImageOps
 
@@ -10,6 +11,8 @@ from . import highres, local_ocr
 from .margins import peripheral
 from .models import Observation
 
+_LINE_ASPECT = 1.25
+_SINGLE_LINE_IOU = 0.70
 _BULLETS = "・·●•▪"
 _LIST_PREFIX = re.compile(r"^[・·●•▪][㐀-鿿](?:入り|風|味|付き|添え|仕立て)")
 _JAPANESE = {"ja", "ja-jp", "japanese", "日本語", "日語", "日语"}
@@ -266,6 +269,113 @@ def recover_corners(image, observed, instances, checkpoint):
             continue
         lines[i] = item.model_copy(update={"approx_bbox": new, "source_text": char + item.source_text})
     return observed.model_copy(update={"items": lines})
+
+
+def _bubble_pitch(lines, bubbles, effects):
+    """Give each balloon one vote and keep effect lettering out of the reference scale."""
+    from .information import _contains_center
+
+    if not bubbles:
+        return None
+    samples = {}
+    for line in lines:
+        x, y, r, b = line
+        short, long = sorted((r - x, b - y))
+        if long < _LINE_ASPECT * short:
+            continue
+        owner = min(
+            (it for it in bubbles if _contains_center(it, line)),
+            key=lambda it: highres._area(it.bounds),
+            default=None,
+        )
+        area = highres._area(line)
+        if not owner or highres._overlap(owner.bounds, line) < 0.55 * area:
+            continue
+        if not any(highres._overlap(line, art) >= 0.5 * area for art in effects):
+            samples.setdefault(owner.bounds, []).append(short)
+    return median(median(heights) for heights in samples.values()) if samples else None
+
+
+def _effect_line(art, lines):
+    """Ignore incidental touching. Multiple distinct lines cannot establish a single crop."""
+    matches = []
+    area = highres._area(art)
+    for line in lines:
+        overlap = highres._overlap(art, line)
+        if overlap < 0.035 * area or overlap < 0.25 * highres._area(line):
+            continue
+        union = highres._area(line) + area - overlap
+        matches.append((overlap / union, line))
+    if not matches:
+        return None
+    score, best = max(matches)
+    if score < 0.50 or any(
+        highres._overlap(best, other) < 0.85 * max(highres._area(best), highres._area(other))
+        for _, other in matches
+    ):
+        return None
+    return score, best
+
+
+def effect_probes(size, instances, rows, *, limit=6, eligible=None, checkpoint=None):
+    """Rank local read-only SFX probes. Neither the crop nor its scale grants erasure."""
+    from math import hypot
+
+    if not rows or not instances or limit <= 0:
+        return []
+    width, height = size
+
+    def valid(box):
+        x, y, r, b = box
+        return 0 <= x < r <= width and 0 <= y < b <= height
+
+    effects = [it.bounds for it in instances if it.role == "sfx" and valid(it.bounds)]
+    if not effects:
+        return []
+    lines = sorted({tuple(box) for box, _, _ in rows if valid(box)})
+    bubbles = [it for it in instances if it.role == "bubble" and valid(it.bounds)]
+    pitch = _bubble_pitch(lines, bubbles, effects)
+    ranked = []
+    for index, art in enumerate(effects):
+        if checkpoint and index % 16 == 0:
+            checkpoint()
+        match = _effect_line(art, lines)
+        if not match:
+            continue
+        score, line = match
+        if eligible is not None and not eligible(line):
+            continue
+        x, y, r, b = art
+        panel = highres.panel_for(instances, art) or (0, 0, width, height)
+        gap = min(
+            (
+                hypot(max(x - c, a - r, 0), max(y - d, t - b, 0))
+                for a, t, c, d in (it.bounds for it in bubbles if highres._overlap(it.bounds, panel))
+            ),
+            default=float("inf"),
+        )
+        short, long = sorted((line[2] - line[0], line[3] - line[1]))
+        # Without text anchors use panel scale only to prioritize probes, never to discard oversized ink.
+        reference = pitch or min(panel[2] - panel[0], panel[3] - panel[1]) / 24
+        near = gap <= 0.5 * reference
+        aligned = long >= _LINE_ASPECT * short
+        strong = score >= _SINGLE_LINE_IOU
+        if not (strong or near or aligned):
+            continue
+        # A convincing match survives even if its lettering is much larger than ordinary dialogue.
+        scale = min(reference, short) / max(reference, short)
+        ranked.append(((strong, near, aligned, score * scale, score), art, line))
+    result = []
+    for _, art, line in sorted(ranked, reverse=True):
+        if any(
+            highres._overlap(line, prev) >= 0.75 * min(highres._area(line), highres._area(prev))
+            for _, prev in result
+        ):
+            continue
+        result.append((art, line))
+        if len(result) >= limit:
+            break
+    return result
 
 
 def handwritten_groups(image, instances, checkpoint):

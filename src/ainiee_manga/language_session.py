@@ -1,5 +1,6 @@
 """Language-only work shares the journal, source bindings, validation and undo history with rendering."""
 
+from .assets import verify_page_source
 from .errors import DomainError
 from .host import HostTranslator
 from .language import evidence, from_script, references, saved_transcript
@@ -16,6 +17,7 @@ def translator(root, options, role="text", timeout=180):
 
 
 def commit(project, page, script, job_id):
+    verify_page_source(project, page)
     if script == page.script and not page.language_stale:
         return page
     request = HostScript(

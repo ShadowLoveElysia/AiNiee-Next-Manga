@@ -53,6 +53,19 @@ def verified_blob(root: Path, digest: str) -> Path:
     return path
 
 
+def verify_page_source(project: ProjectStore, page) -> None:
+    """Recheck both immutable blobs before a late OCR or rendering result can be committed."""
+    current = project.page(page.id)
+    if (
+        current.revision != page.revision
+        or current.source.content_hash != page.source.content_hash
+        or current.source.working_hash != page.source.working_hash
+    ):
+        raise DomainError("EDIT_CONFLICT", "Page changed while processing")
+    for digest in {page.source.content_hash, page.source.working_hash}:
+        verified_blob(project.root, digest)
+
+
 def _publish(root: Path, staged: Path, digest: str) -> None:
     target = blob_path(root, digest)
     target.parent.mkdir(parents=True, exist_ok=True)

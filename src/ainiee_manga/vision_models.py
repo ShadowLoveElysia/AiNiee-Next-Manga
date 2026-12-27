@@ -117,12 +117,22 @@ def recognition_revision(ocr, *, edge=False):
         package = None
     paths = [Path(os.environ["AINIEE_MANGA_REC_MODEL"])] if os.environ.get("AINIEE_MANGA_REC_MODEL") else []
     revisions = []
-    if ocr in {"rapidocr", "hayai"} and (detector := _model(PPOCR_V6)):
-        paths.append(detector)
-        revisions.append("ppocr-v6-2x-tiles")
+    if ocr in {"rapidocr", "hayai"}:
+        try:
+            if detector := _model(PPOCR_V6):
+                paths.append(detector)
+                revisions.append("ppocr-v6-2x-seams-1")
+        except DomainError as exc:
+            if exc.code != "MODEL_INVALID":
+                raise
+            # The optional detector reports the error on the page without blocking primary OCR.
+            revisions.append("ppocr-v6-invalid")
     if ocr == "hayai":
-        revisions.extend(["local-quantity-cells-1", "scene-regions-3"])
-        paths.extend(hayai._MODEL.glob("*"))
+        revisions.extend(["local-quantity-cells-1", "scene-regions-3", "effect-probe-1", "directional-recrop-1"])
+        model = hayai.selection()
+        revisions.extend([model.revision, os.environ.get("AINIEE_MANGA_DEVICE", "auto")])
+        paths.extend(model.files)
+        paths.append(model.site / "hayai_onnx.py")
         detector = _model(HIGHRES)
         if detector:
             revisions.extend(["highres-source-review", edge])

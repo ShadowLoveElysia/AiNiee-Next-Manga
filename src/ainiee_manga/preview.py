@@ -6,7 +6,7 @@ from dataclasses import replace
 from threading import Lock
 from io import BytesIO
 from pydantic import Field
-from .assets import ingest_asset
+from .assets import ingest_asset, verify_page_source
 from .autocheck import PageChecks
 from .errors import DomainError
 from .jobs import exclusive
@@ -157,6 +157,7 @@ def save(project, page_id, body):
             plate = ingest_asset(project, BytesIO(_png(paper.clean)))
             asset = ingest_asset(project, BytesIO(_png(result)))
         request = SaveDrawing(**body.model_dump(), asset_id=asset.id, clean_plate=plate.id, ink=archive.items)
+        verify_page_source(project, page)
         receipt = project.edit(page.project_id, request, "compose", page_id)
         updated = project.page(page_id)
         if updated.revision != receipt.page_revision:

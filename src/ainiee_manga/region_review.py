@@ -339,21 +339,25 @@ def complete_punctuation(image, item, instances):
     return replace(item, bounds=bounds, mask=mask)
 
 
-def context_box(image, box, instances):
+def context_box(image, box, instances, *, search_margin=None):
     """Pad local recognition only, stopping at adjacent ink and panel edges."""
     x, y, r, b = box
     width, height = r - x, b - y
-    margin = min(12, max(6, round(min(width, height) * 0.09)))
+    margin = search_margin or min(12, max(6, round(min(width, height) * 0.09)))
     # Preserve the local reader's narrow context for balloons and nested
     # detections. A wider margin here often admits a rim or a second column.
-    if margin > 6 and any(
-        (it.role == "bubble" and _contains_center(it, box))
-        or (
-            it.role == "text"
-            and _area(it.bounds) < 0.75 * _area(box)
-            and highres._overlap(it.bounds, box) > 0.7 * _area(it.bounds)
+    if (
+        search_margin is None
+        and margin > 6
+        and any(
+            (it.role == "bubble" and _contains_center(it, box))
+            or (
+                it.role == "text"
+                and _area(it.bounds) < 0.75 * _area(box)
+                and highres._overlap(it.bounds, box) > 0.7 * _area(it.bounds)
+            )
+            for it in instances or ()
         )
-        for it in instances or ()
     ):
         margin = 6
     left, top, right, bottom = highres.panel_for(instances, box) or (0, 0, *image.size)
@@ -374,6 +378,139 @@ def context_box(image, box, instances):
             if t >= b:
                 bottom = min(bottom, t)
     return left, top, right, bottom
+
+
+def _recrop_size(box):
+    x, y, r, b = box
+    return min(r - x, b - y) >= 8 and max(r - x, b - y) <= 2048 and _area(box) <= 350_000
+
+
+def _safe_extension(box, bounds, instances):
+    """Check partial overlaps and corners that axial context limits cannot exclude."""
+    for it in instances or ():
+        if it.role not in {"text", "sfx", "bubble", "panel"}:
+            continue
+        overlap = highres._overlap(it.bounds, bounds)
+        if not overlap:
+            continue
+        if overlap == highres._overlap(it.bounds, box) and not (
+            it.role == "bubble" and overlap >= 0.6 * _area(box)
+        ):
+            continue
+        if it.role in {"text", "sfx"} or overlap != _area(bounds):
+            return False
+        if it.role == "bubble" and it.mask is not None:
+            # A rectangular balloon prediction can include panel art in its corners.
+            x, y, r, b = bounds
+            a, t = it.bounds[:2]
+            with it.mask.crop((x - a, y - t, r - a, b - t)) as scope:
+                scope.paste(255, (box[0] - x, box[1] - y, box[2] - x, box[3] - y))
+                if not scope.getextrema()[0]:
+                    return False
+    return True
+
+
+def _cut_strokes(ink, core, support):
+    """Only follow closed components owned by this detection, never an entering rule or frame."""
+    import cv2
+    import numpy as np
+
+    from .repair import ink_components
+
+    inside = np.zeros(ink.shape, bool)
+    inside[core] = True
+    labels, owned, covered = ink_components(ink.astype(np.uint8), inside)
+    if len(owned) > 1024:
+        return None
+    if support is not None:
+        owned &= np.bincount(labels[core][np.asarray(support) > 0], minlength=len(owned)) > 0
+    owned[labels[[0, -1], :]] = False
+    owned[labels[:, [0, -1]]] = False
+    extra = owned[labels] & ~inside
+    if not extra.any():
+        return None
+    crossing = np.unique(labels[extra])
+    if len(crossing) > 12:
+        return None
+    for key in crossing:
+        component = (labels == key).astype(np.uint8)
+        _, _, w, h = cv2.boundingRect(component)
+        if covered[key] < 5 or min(w, h) * 6 < max(w, h) or not 0.13 <= component.sum() / (w * h) <= 0.94:
+            return None
+    return extra
+
+
+def recrop_box(image, box, instances, *, lines=()):
+    """Propose one local OCR crop in working coordinates, without changing edit or erase bounds."""
+    import numpy as np
+
+    x, y, r, b = box
+    if not (0 <= x < r <= image.width and 0 <= y < b <= image.height):
+        return None
+    if not _recrop_size(box):
+        return None
+    # Search on both sides of a possible cut at the working scale. Only actual
+    # stroke tips determine the new crop, never the full search margin.
+    margin = min(32, max(6, round(min(r - x, b - y) * 0.15)))
+    a, t, c, d = context_box(image, box, instances, search_margin=margin)
+    if (a, t, c, d) == box:
+        return None
+    with image.crop((a, t, c, d)) as tile:
+        if "A" in tile.getbands() and tile.getextrema()[-1][0] < 255:
+            return None
+        with tile.convert("L") as gray:
+            pixels = np.asarray(gray)
+    core = np.s_[y - t : b - t, x - a : r - a]
+    if (pixels[core] >= 232).mean() >= 0.65:
+        ink = pixels < 155
+    elif (pixels[core] <= 23).mean() >= 0.65:
+        ink = pixels > 100
+    else:
+        return None
+    if not (ink[[y - t, b - t - 1], x - a : r - a].any() or ink[y - t : b - t, [x - a, r - a - 1]].any()):
+        return None
+    support = highres.support(instances, box)
+    try:
+        extra = _cut_strokes(ink, core, support)
+    finally:
+        if support is not None:
+            support.close()
+    if extra is None:
+        return None
+    yy, xx = np.where(extra)
+    left, top, right, bottom = (
+        int(xx.min()) + a,
+        int(yy.min()) + t,
+        int(xx.max()) + a + 1,
+        int(yy.max()) + t + 1,
+    )
+    reach = max(x - left, y - top, right - r, bottom - b)
+    # A couple of pixels at the edge need independent evidence from a matching line.
+    if reach < 3 and not any(
+        0 < 0.6 * _area(line) <= highres._overlap(line, box)
+        and (hit := _intersection(line, (left, top, right, bottom)))
+        and extra[hit[1] - t : hit[3] - t, hit[0] - a : hit[2] - a].any()
+        for line in lines
+    ):
+        return None
+    bounds = (
+        left - 1 if left < x else x,
+        top - 1 if top < y else y,
+        right + 1 if right > r else r,
+        bottom + 1 if bottom > b else b,
+    )
+    if (
+        not _recrop_size(bounds)
+        or bounds == (0, 0, *image.size)
+        or not _safe_extension(box, bounds, instances)
+    ):
+        return None
+    nx, ny, nr, nb = bounds
+    # A different component in the added strip would admit a neighboring glyph.
+    ink[core] = False
+    if np.any((ink & ~extra)[ny - t : nb - t, nx - a : nr - a]):
+        return None
+    return bounds
 
 
 def _effect_conflict(instances, box, bounds, mask):
