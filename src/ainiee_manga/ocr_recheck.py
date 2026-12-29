@@ -194,6 +194,7 @@ def _eligible(job, page, transcript, evidence, fingerprint, language):
             or line._ocr_decision
             or line.approx_bbox != entry.bounds
             or entry.role == "sfx"
+            or evidence.get("bindings", {}).get(entry.item_id, {}).get("local_only")
             or not _valid_box(entry.detection, page)
             or not any(c.source in {"hayai", "charspot", "rapidocr"} for c in entry.choices)
         ):

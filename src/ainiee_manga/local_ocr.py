@@ -385,11 +385,15 @@ def _review_text(image, box, read):
     return text if _usable_crop_text(text) else ""
 
 
-def _split_block(plan, region, items, read_crop, remaining):
+def _split_block(plan, region, items, read_crop, remaining, *, primary=""):
     from .quality import _area
 
     split = plan.split_rows(region)
     if not split or len(items) + len(split) + remaining > 1000 or _area(region.bounds) > 350_000:
+        return False
+    # Only a verified dividing rule can override a readable block. Whitespace alone cannot.
+    if primary and region.bounds not in plan.ruled:
+        plan.counts["primary_preserved"] += 1
         return False
     plan.counts["split_attempts"] += 1
     try:
@@ -400,32 +404,131 @@ def _split_block(plan, region, items, read_crop, remaining):
     if len(values) != len(split) or not all(_usable_crop_text(value) for value in values):
         return False
     for row, value in zip(split, values, strict=True):
-        items.append(Observation(
-            reading_order=len(items) + 1, approx_bbox=row, source_text=value,
-            block_type="other", tone=V6_REVIEW_TONE, is_mark=True,
-        ))
+        items.append(
+            Observation(
+                reading_order=len(items) + 1,
+                approx_bbox=row,
+                source_text=value,
+                block_type="other",
+                tone=V6_REVIEW_TONE,
+                is_mark=True,
+            )
+        )
         if plan.cross:
-            plan.cross.bind(items[-1], row, "split", plan.instances, parent=region.bounds)
+            plan.cross.bind(
+                items[-1],
+                row,
+                "split",
+                plan.instances,
+                parent=region.bounds,
+                local_only=row in plan.local_only,
+            )
     plan.occupied.append(region.bounds)
     plan.counts["split_blocks"] += 1
     plan.record("split", region.bounds, region.bounds, region=region, lines=split)
     return True
 
 
+def _supplement_token(crop):
+    if crop.height > 1.8 * crop.width:
+        with crop.transpose(Image.Transpose.ROTATE_90) as token:
+            text, confidence = read_token(token)
+    else:
+        text, confidence = read_token(crop)
+    return text if confidence >= 0.65 else ""
+
+
 def _supplement_text(image, box, read_crop, cross=None):
-    with image.crop(box) as crop, crop.resize(
-        (crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS
-    ) as enlarged:
+    with (
+        image.crop(box) as crop,
+        crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS) as enlarged,
+    ):
         if cross:
             return cross.read(enlarged, box, role="supplement")
         if read_crop:
             return read_crop(enlarged).strip()
-        if enlarged.height > 1.8 * enlarged.width:
-            with enlarged.transpose(Image.Transpose.ROTATE_90) as token:
-                text, confidence = read_token(token)
-        else:
-            text, confidence = read_token(enlarged)
-        return text if confidence >= 0.65 else ""
+        return _supplement_token(enlarged)
+
+
+def _rectified_supplement(plan, box, text, read_crop):
+    """Only local backends may inspect a second view. Keep the rectangular reading on disagreement."""
+    from . import scene_detection
+    from .ocr_text import same_display
+
+    quad = plan.quads.get(box)
+    if quad is None or (read_crop is not None and not plan.cross):
+        return text, None
+    try:
+        import cv2
+    except ImportError:
+        plan.warn("ocr_supplement_failed")
+        return text, None
+
+    try:
+        row = scene_detection.supplement_row(plan.image.size, box, quad)
+        if row is None:
+            return text, None
+        if plan.checkpoint:
+            plan.checkpoint()
+        padded, margin = scene_detection.supplement_crop(plan.image, box, row)
+        with padded:
+            plan.counts["rectified_reads"] += 1
+            retry = (
+                plan.cross.read(padded, box, role="rectified", margin=margin, quad=row.corners)
+                if plan.cross
+                else _supplement_token(padded)
+            )
+            if not plan.cross and plan.checkpoint:
+                plan.checkpoint()
+            info = dict(quad=row.corners, angle=round(row.angle, 3), input_size=padded.size, margin=margin)
+    except DomainError as exc:
+        plan.failed(exc)
+        return text, None
+    except (cv2.error, ImportError, OSError, ValueError):
+        plan.warn("ocr_supplement_failed")
+        return text, None
+    if (
+        not _usable_crop_text(retry)
+        or peripheral(box, plan.image.size, retry)
+        or _margin_label(plan.image, box, retry)
+    ):
+        status = "unread"
+    elif not _usable_crop_text(text):
+        status = "recovered"
+        text = retry
+    elif same_display(text, retry):
+        status = "agreed"
+    else:
+        status = "conflict"
+        if not plan.cross:
+            info["alternative"] = retry
+    info["status"] = status
+    plan.counts["rectified_" + status] += 1
+    return text, info
+
+
+def _fallback_supplement(plan, box, layout, art, review_crop):
+    from . import highres
+    from .repair import note_mask
+
+    # Existing consent covers only the original, unscaled rectangle of an eligible line.
+    if (
+        art
+        or not review_crop
+        or box in plan.local_only
+        or any(highres._overlap(box, prior) for prior in layout + plan.occupied)
+    ):
+        return None
+    text = _review_text(plan.image, box, review_crop)
+    if not text or peripheral(box, plan.image.size, text) or _margin_label(plan.image, box, text):
+        return None
+    tone = V6_VISION_REVIEW_TONE
+    mask = note_mask(plan.image, box)
+    if mask is not None:
+        with mask:
+            if min(box[2] - box[0], box[3] - box[1]) >= 9 and mask.getbbox() is not None:
+                tone = "手写"
+    return text, tone
 
 
 def _v6_review_items(image, items, regions, read_crop, checkpoint, review_crop=None, *, page_review=None):
@@ -437,8 +540,9 @@ def _v6_review_items(image, items, regions, read_crop, checkpoint, review_crop=N
     if review_crop is not None and read_crop is None:
         try:
             known = set(plan.quads)
-            plan.rows.extend(row for row in _detected_lines(image, checkpoint, regions_only=True)
-                             if row[0] not in known)
+            plan.rows.extend(
+                row for row in _detected_lines(image, checkpoint, regions_only=True) if row[0] not in known
+            )
         except DomainError as exc:
             plan.failed(exc)
     if not plan.rows:
@@ -452,14 +556,27 @@ def _v6_review_items(image, items, regions, read_crop, checkpoint, review_crop=N
     if page_review is None:
         plan.occupied = [item.approx_bbox for item in items]
     additions = []
+    read_lines = []
     layout = [item.approx_bbox for item in items]
+    primary = [it.approx_bbox for it in items if not it.is_mark]
     for box, art in plan.candidates():
         if plan.counts["supplement_reads"] >= MAX_SUPPLEMENTS or len(items) + len(additions) >= 1000:
             plan.warn("ocr_review_limit")
             break
-        if intersects_text(box, (item.approx_bbox for item in additions)):
+        owner = plan.primary_owner(box, primary) if not art and plan.local_reader else None
+        if owner:
+            plan.local_only.add(box)
+            if detached := plan.independent_crop(box, layout):
+                plan.counts["independent_crop"] += 1
+                plan.ownership[detached] = "independent"
+                plan.local_only.add(detached)
+                box, owner = detached, None
+        if intersects_text(box, read_lines):
             plan.counts["duplicate"] += 1
             continue
+        # Local OCR can inspect a gap inside a protected SFX union. Its upload scope stays unchanged.
+        if intersects_text(box, (item.approx_bbox for item in additions)):
+            plan.local_only.add(box)
         if checkpoint:
             checkpoint()
         plan.counts["supplement_reads"] += 1
@@ -473,46 +590,153 @@ def _v6_review_items(image, items, regions, read_crop, checkpoint, review_crop=N
         if peripheral(box, image.size, text) or _margin_label(image, box, text):
             plan.counts["margin"] += 1
             continue
+        text, rectified = _rectified_supplement(plan, box, text, read_crop)
+        probe = {}
+        if rectified:
+            probe["rectified"] = rectified
+        if art or rectified or box in plan.local_only:
+            probe["local_only"] = True
         tone = V6_REVIEW_TONE
         fallback = not _usable_crop_text(text)
         if fallback:
-            # Newly admitted overlaps and SFX probes were never part of crop upload consent.
-            if (art or not review_crop or box in plan.local_only
-                    or any(highres._overlap(box, prior) for prior in layout + plan.occupied)):
+            result = _fallback_supplement(plan, box, layout, art, review_crop)
+            if result is None:
                 plan.counts["unread"] += 1
+                if rectified:
+                    plan.record("sfx" if art else "line", art or box, box, line=box, scale=2, **probe)
                 continue
-            text = _review_text(image, box, review_crop)
-            if not text or peripheral(box, image.size, text) or _margin_label(image, box, text):
-                plan.counts["unread"] += 1
-                continue
-            from .repair import note_mask
-
-            tone = V6_VISION_REVIEW_TONE
-            mask = note_mask(image, box)
-            if mask is not None:
-                with mask:
-                    if min(box[2] - box[0], box[3] - box[1]) >= 9 and mask.getbbox() is not None:
-                        tone = "手写"
+            text, tone = result
         if art:
             tone = "拟声待复核"
         protected = protected_bounds(box, art) if art else box
+        if owner:
+            plan.counts["primary_overlap"] += 1
+            plan.record("overlap", owner, box, line=box, scale=2, alternative=text, **probe)
+            continue
         item = Observation(
-            reading_order=len(items) + len(additions) + 1, approx_bbox=protected,
-            source_text=text, is_mark=True, block_type="sfx" if art else "other", tone=tone,
+            reading_order=len(items) + len(additions) + 1,
+            approx_bbox=protected,
+            source_text=text,
+            is_mark=True,
+            block_type="sfx" if art else "other",
+            tone=tone,
         )
         plan.counts["sfx_kept" if art else "supplement_kept"] += 1
-        plan.record("sfx" if art else "line", art or box, box, line=box, scale=2, layout=protected)
+        plan.record("sfx" if art else "line", art or box, box, line=box, scale=2, layout=protected, **probe)
         if plan.cross:
-            plan.cross.bind(item, box, "sfx" if art else "supplement", plan.instances, parent=art, fallback=fallback)
+            plan.cross.bind(
+                item,
+                box,
+                "sfx" if art else "supplement",
+                plan.instances,
+                parent=art,
+                fallback=fallback,
+                probe=probe,
+            )
         else:
             from .planning import digest
 
             plan.targets[digest([item.source_text, item.approx_bbox])] = dict(
-                owner=box, panel=highres.panel_for(plan.instances, box), kind="sfx" if art else "supplement",
-                parent=art, reads=[], fallback=fallback, source="rapidocr" if not read_crop else "draft",
+                owner=box,
+                panel=highres.panel_for(plan.instances, box),
+                kind="sfx" if art else "supplement",
+                parent=art,
+                reads=[],
+                fallback=fallback,
+                source="rapidocr" if not read_crop else "draft",
+                **probe,
             )
+        read_lines.append(box)
         additions.append(item)
+    if (
+        plan.local_reader
+        and plan.cross
+        and japanese(plan.cross.language)
+        and plan.counts["supplement_reads"] < MAX_SUPPLEMENTS
+    ):
+        from .ocr_fragments import recover
+
+        recover(plan, items, additions)
     return additions
+
+
+def _primary_readings(
+    image,
+    blocks,
+    region_map,
+    instances,
+    scene_text,
+    language,
+    checkpoint,
+    *,
+    read_crop,
+    for_layout,
+    detect_blocks,
+    review,
+    review_crop,
+    cross,
+):
+    """Finish primary recognition before a supplementary detector can change the reading units."""
+    from . import region_review, source_review
+
+    for box, text in blocks:
+        detected = box
+        retry_crop = None
+        text = scene_text.get(box, text)
+        mark = peripheral(box, image.size, text) or _margin_label(image, box, text)
+        region = region_map.get(box)
+        effect = region_review.effect_overlap(region, instances) if for_layout else None
+        lines = region.lines if region and not effect else ()
+        if for_layout and not mark and not lines and not effect and box not in scene_text:
+            box = _adjacent_punctuation(image, box)
+        if lines and not mark:
+            try:
+                text = _read_rows(image, lines, read_crop, checkpoint, cross=cross, owner=detected)
+                if review and for_layout:
+                    text = source_review.review_list(image, lines, text, read_crop, checkpoint)
+            except DomainError as exc:
+                if review_crop is None or exc.code != "OCR_FAILED":
+                    raise
+                text = ""
+        if read_crop is not None and not text:
+            if checkpoint:
+                checkpoint()
+            if box == (0, 0, image.width, image.height):
+                raise DomainError("OCR_LIMIT", "Full-page detection cannot be sent as a crop", 422)
+            crop_box = box
+            body = box
+            if detect_blocks:
+                # Only local recognition gets context pixels. Cloud crops retain the exact authorized box.
+                if for_layout:
+                    crop_box = effect[1] if effect else region_review.context_box(image, box, instances)
+                else:
+                    x, y, r, b = box
+                    crop_box = max(0, x - 6), max(0, y - 6), min(image.width, r + 6), min(image.height, b + 6)
+                if review and for_layout and not effect:
+                    body = source_review.ruby_body(image, box, language)
+                    if body != box:
+                        crop_box = body
+            with image.crop(crop_box) as cropped:
+                if mark and not detect_blocks:
+                    # Marginal text never goes to a cloud crop reader.
+                    import numpy as np
+
+                    rows = _detect(np.asarray(cropped.convert("RGB"))[:, :, ::-1].copy())
+                    text = " ".join(row[1] for row in rows).strip()
+                else:
+                    try:
+                        text = (
+                            cross.read(cropped, crop_box, owner=detected)
+                            if cross
+                            else read_crop(cropped).strip()
+                        )
+                    except DomainError as exc:
+                        if review_crop is None or exc.code != "OCR_FAILED":
+                            raise
+                        text = ""
+            if detect_blocks and not (mark or effect or lines) and body == box:
+                retry_crop = crop_box
+        yield detected, box, text, mark, region, effect, lines, retry_crop
 
 
 def recognize(
@@ -560,8 +784,24 @@ def recognize(
         region_map = {it.bounds: it for it in instances if it.role == "text"}
         if len(blocks) > 1000:
             raise DomainError("OCR_LIMIT", "Too many text regions", 422)
+    readings = _primary_readings(
+        image,
+        blocks,
+        region_map,
+        instances,
+        scene_text,
+        language,
+        checkpoint,
+        read_crop=read_crop,
+        for_layout=for_layout,
+        detect_blocks=detect_blocks,
+        review=review,
+        review_crop=review_crop,
+        cross=cross,
+    )
     plan = None
     if for_layout and supplement and (detect_blocks or read_crop is None):
+        readings = list(readings)
         from .ocr_review import PageReview
 
         plan = PageReview(image, instances, checkpoint, evidence, cross=cross)
@@ -569,67 +809,15 @@ def recognize(
         plan.local_reader = detect_blocks and read_crop is not None
     observed_regions = {}
     protected_effects = set()
-    for index, (box, text) in enumerate(blocks):
-        detected = box
+    for index, reading in enumerate(readings):
+        detected, box, text, mark, region, effect, lines, retry_crop = reading
         recropped = False
-        text = scene_text.get(box, text)
-        mark = peripheral(box, image.size, text) or _margin_label(image, box, text)
-        region = region_map.get(box)
-        effect = region_review.effect_overlap(region, instances) if for_layout else None
-        lines = region.lines if region and not effect else ()
-        if plan and plan.local_reader and region and not (mark or effect or lines or text):
-            if _split_block(plan, region, items, read_crop, len(blocks) - index - 1):
+        if plan and retry_crop:
+            if region and _split_block(plan, region, items, read_crop, len(blocks) - index - 1, primary=text):
                 continue
-        if for_layout and not mark and not lines and not effect and box not in scene_text:
-            box = _adjacent_punctuation(image, box)
-        if lines and not mark:
-            try:
-                text = _read_rows(image, lines, read_crop, checkpoint, cross=cross, owner=detected)
-                if review and for_layout:
-                    text = source_review.review_list(image, lines, text, read_crop, checkpoint)
-            except DomainError as exc:
-                if review_crop is None or exc.code != "OCR_FAILED":
-                    raise
-                text = ""
-        if read_crop is not None and not text:
-            if checkpoint:
-                checkpoint()
-            if box == (0, 0, image.width, image.height):
-                raise DomainError("OCR_LIMIT", "Full-page detection cannot be sent as a crop", 422)
-            crop_box = box
-            body = box
-            if detect_blocks:
-                # Only local recognition gets context pixels. Cloud crops retain the exact authorized box.
-                if for_layout:
-                    crop_box = effect[1] if effect else region_review.context_box(image, box, instances)
-                else:
-                    x, y, r, b = box
-                    crop_box = max(0, x - 6), max(0, y - 6), min(image.width, r + 6), min(image.height, b + 6)
-                if review and for_layout and not effect:
-                    body = source_review.ruby_body(image, box, language)
-                    if body != box:
-                        crop_box = body
-            with image.crop(crop_box) as cropped:
-                if mark and not detect_blocks:
-                    # Marginal text never goes to a cloud crop reader.
-                    import numpy as np
-
-                    rows = _detect(np.asarray(cropped.convert("RGB"))[:, :, ::-1].copy())
-                    text = " ".join(row[1] for row in rows).strip()
-                else:
-                    try:
-                        text = (
-                            cross.read(cropped, crop_box, owner=detected)
-                            if cross else read_crop(cropped).strip()
-                        )
-                    except DomainError as exc:
-                        if review_crop is None or exc.code != "OCR_FAILED":
-                            raise
-                        text = ""
-            if plan and plan.local_reader and not (mark or effect or lines) and body == box:
-                text, recropped = plan.reread(detected, crop_box, region, read_crop, text)
-                if recropped:
-                    box = plan.protected[detected]
+            text, recropped = plan.reread(detected, retry_crop, region, read_crop, text)
+            if recropped:
+                box = plan.protected[detected]
         recovered = False
         if cross and not text and not mark and not effect:
             # Present a local-only proposal as a protected mark. Never submit it for translation.

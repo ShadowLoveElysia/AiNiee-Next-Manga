@@ -8,7 +8,7 @@ version = "0.16.0"
 description = "Portable manga projects and local review worker for AiNiee-Next"
 readme = "README.md"
 license = "GPL-3.0-only"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSE.manga-remake-ui", "LICENSE.Folirina"]
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.128,<1",

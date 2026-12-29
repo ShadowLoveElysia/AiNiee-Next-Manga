@@ -9,7 +9,7 @@ from pydantic import Field
 from . import margins, quantities
 from .errors import DomainError
 from .models import Digest, Id, Line, Model, Revision, Text
-from .ocr_text import display_spans, japanese, prepare
+from .ocr_text import display_spans, japanese, prepare, same_display
 from .planning import digest
 from .quality import Box, _intersection
 from .storage import identifier
@@ -162,11 +162,59 @@ def _secondary(record):
     return "".join(g["text"] for g in groups).strip()
 
 
+def _rectified_readings(item, info, records, language, risks):
+    """Prioritize the two same-model views, then distinct valid CharSpot readings within the UI limit."""
+    recovered = info["status"] == "recovered"
+    conflict = info["status"] == "conflict"
+    first = item.source_text
+    if conflict:
+        risks.append("disagreement")
+    if not records:
+        choices = [_choice("rapidocr", first, [], recrop=recovered)]
+        if conflict:
+            other = info["alternative"]
+            choices.append(_choice("rapidocr", other, [], recrop=True))
+            risks.extend(_semantic(first, other, language, first + other))
+        return choices
+
+    roles = [r["role"] for r in records]
+    if roles != ["supplement", "rectified"] and not (recovered and roles == ["rectified"]):
+        return []
+    primary, retry = records[0], records[-1]
+    chosen = retry if recovered else primary
+    if _primary(chosen) != first:
+        return []
+    if info["status"] == "agreed" and "truncated" in primary["risks"] and _primary(retry) == first:
+        chosen = retry
+    choices = [
+        _choice(
+            "hayai", first, [chosen], recrop=chosen is retry, selectable="truncated" not in chosen["risks"]
+        )
+    ]
+    if conflict:
+        other = _primary(retry)
+        choices.append(
+            _choice("hayai", other, [retry], recrop=True, selectable="truncated" not in retry["risks"])
+        )
+        risks.extend(_semantic(first, other, language, first + other))
+    for record in records:
+        other = _secondary(record)
+        if not other or any(same_display(other, c.text) for c in choices):
+            continue
+        choices.append(_choice("charspot", other, [record], recrop=record is retry))
+        risks.extend(_semantic(first, other, language, first + other))
+        if len(choices) == 3:
+            break
+    return choices
+
+
 def _readings(item, target, records, language, risks):
     """Only complete regions are selectable. Never splice a lone row into an unrelated block."""
     if target.get("fallback"):
         risks.append("fallback")
         return [_choice("fallback", item.source_text, records)], []
+    if info := target.get("rectified"):
+        return _rectified_readings(item, info, records, language, risks), []
     if not records:
         return [_choice(target.get("source", "draft"), item.source_text, [])], []
     rows = target.get("rows")
@@ -319,6 +367,8 @@ def bind_reviews(page, transcript, evidence, language, job_id, fingerprint):
         raise DomainError("TRANSCRIPT_INVALID", "Missing OCR request identity", 422)
     index = {r["request_id"]: r for r in records}
     owners = Counter(req for target in (*targets.values(), *gaps.values()) for req in target["reads"])
+    for target in targets.values():
+        owners.update(part["read"] for part in target.get("fragments", ()))
     if len(index) != len(records) or any(n != 1 or req not in index for req, n in owners.items()):
         raise DomainError("TRANSCRIPT_INVALID", "Invalid OCR request ownership", 422)
     origin = dict(
@@ -354,6 +404,11 @@ def bind_reviews(page, transcript, evidence, language, job_id, fingerprint):
         if any(index[req]["detection"] != target["owner"] for req in target["reads"]):
             raise DomainError("TRANSCRIPT_INVALID", "Invalid OCR request ownership", 422)
         reads = [index[req] for req in target["reads"]]
+        for part in target.get("fragments", ()):
+            linked = index[part["read"]]
+            if linked["detection"] != part["box"] or linked["role"] != "supplement":
+                raise DomainError("TRANSCRIPT_INVALID", "Invalid OCR fragment ownership", 422)
+            linked["item_id"] = item.item_id
         entry = _conflict(item, target, reads, language, origin)
         entries.append(entry)
         evidence.setdefault("bindings", {})[item.item_id] = target

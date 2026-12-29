@@ -343,7 +343,7 @@ class Paragraph:
         missed = min(len(self.pauses), len(rows) - 1) - pauses
         return splits, weak, missed + int(len(self.units) <= 5 and self.text[-1] not in "ー―—")
 
-    def wrap(self, measure, widths, *, exact=False, emergency=False):
+    def wrap(self, measure, widths, *, exact=False, emergency=False, selected_pair=False):
         """Find the minimum cost path through legal breaks, respecting hard newlines."""
         units, text = self.units, self.text
         count = len(units)
@@ -353,7 +353,7 @@ class Paragraph:
             and self.vertical
             and exact
             and len(widths) == 2
-            and 6 <= self.content[-1] <= 8
+            and 6 <= self.content[-1] <= (16 if selected_pair else 8)
             and not self.pauses
             and not re.search(r"[\r\n]", text)
         )
@@ -392,7 +392,9 @@ class Paragraph:
                         cost += self.phrase_cost(end, row, len(widths))
                     # Compare only ordinary word boundaries. Keep stronger linguistic constraints intact.
                     if balance_pair and row == 0 and end < count and cost < 1:
-                        cost += 0.10 * abs(2 * self.content[end] - self.content[-1])
+                        difference = abs(2 * self.content[end] - self.content[-1])
+                        weight_per_char = 0.10 if self.content[-1] <= 8 else 0.16
+                        cost += min(0.8, weight_per_char * difference)
                     slack = 1 - length / width
                     tail = (end == count or hard) and start and text[units[start - 1].start] not in "\r\n"
                     value = score + 1 + cost + weight * slack**2 + (1.8 if tail and slack > 0.67 else 0)

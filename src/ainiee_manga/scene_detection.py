@@ -39,6 +39,14 @@ def _line_box(box):
     return 80 <= r - x <= 1600 and 15 <= b - y <= 560 and r - x >= 1.65 * (b - y) and _area(box) <= 350_000
 
 
+def _measure(corners):
+    a, b, c, d = corners
+    dx, dy = (b - a + c - d) / 2
+    width = round(hypot(dx, dy))
+    height = round((hypot(*(d - a)) + hypot(*(c - b))) / 2)
+    return width, height, degrees(atan2(dy, dx))
+
+
 def _match(box, quads):
     import cv2
     import numpy as np
@@ -56,14 +64,61 @@ def _match(box, quads):
             continue
         if min(xs) < box[0] - 1 or min(ys) < box[1] - 1 or max(xs) > box[2] + 1 or max(ys) > box[3] + 1:
             continue
-        a, b, c, d = corners
-        dx, dy = (b - a + c - d) / 2
-        width = round(hypot(dx, dy))
-        height = round((hypot(*(d - a)) + hypot(*(c - b))) / 2)
-        angle = degrees(atan2(dy, dx))
+        width, height, angle = _measure(corners)
         if 15 <= height <= 180 and width >= 3.2 * height and abs(angle) <= 38:
             return Row(tuple(quad), width, height, angle)
     return None
+
+
+def validated_quad(size, box, quad):
+    """Accept a finite convex polygon only for its exact PP-OCR floor/ceil owner on the page."""
+    import cv2
+    import numpy as np
+
+    x, y, r, bottom = box
+    if not (0 <= x < r <= size[0] and 0 <= y < bottom <= size[1]) or _area(box) > 350_000:
+        return None
+    try:
+        points = np.asarray(quad, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if points.shape != (4, 2) or not np.isfinite(points).all():
+        return None
+    inset = np.concatenate((points.min(axis=0) - box[:2], box[2:] - points.max(axis=0)))
+    if inset.min() < 0 or inset.max() >= 1 or not cv2.isContourConvex(np.float32(points)):
+        return None
+    return points
+
+
+def supplement_row(size, box, quad):
+    """Accept only oriented line detections that can be rectified without changing the reading axis."""
+    import numpy as np
+
+    points = validated_quad(size, box, quad)
+    if points is None:
+        return None
+    # PP-OCR may start on a vertical edge. Rotate the index, never mirror or transpose the text.
+    edges = np.roll(points, -1, axis=0) - points
+    directions = np.degrees(np.arctan2(edges[:, 1], edges[:, 0]))
+    start = int(np.argmin(abs(directions)))
+    tilts = (np.roll(directions, -start) - (0, 90, 180, 270) + 180) % 360 - 180
+    if np.max(abs(tilts)) >= 45 or np.ptp(tilts) > 15:
+        return None
+    lengths = np.linalg.norm(edges, axis=1).reshape(2, 2)
+    if np.any(lengths.max(axis=0) > 1.35 * lengths.min(axis=0)):
+        return None
+
+    corners = np.roll(points, -start, axis=0)
+    width, height, angle = _measure(corners)
+    if min(width, height) < 7 or not 14 <= max(width, height) <= 1600 or width * height > 350_000:
+        return None
+    if height > width:
+        a, b, c, d = corners
+        dx, dy = d - a + c - b
+        angle = degrees(atan2(-dx, dy))
+    if max(width, height) < 1.25 * min(width, height) or not 5 <= round(abs(angle), 6) <= 38:
+        return None
+    return Row(tuple(map(tuple, corners.tolist())), width, height, angle)
 
 
 def _align(row, rows):
@@ -156,33 +211,55 @@ def project_glyphs(glyphs, quad, size, margin):
     return [dict(glyph, box=box) for glyph, box in zip(glyphs, boxes.tolist(), strict=True)]
 
 
-def _read_line(image, box, row, language, read_crop, *, cross=None):
+def _warp(image, box, row, scale):
     import cv2
     import numpy as np
-    from PIL import Image, ImageOps
-    from .bridge.translator import _chinese
 
     quad = np.float32(row.corners) - np.float32(box[:2])
-    w, h = row.width, row.height
+    w, h = row.width * scale, row.height * scale
     rect = np.float32([[0, 0], [w, 0], [w, h], [0, h]])
     matrix = cv2.getPerspectiveTransform(quad, rect)
-    with image.crop(box) as crop:
-        pixels = cv2.warpPerspective(
-            np.asarray(crop.convert("RGB")),
+    with image.crop(box) as crop, crop.convert("RGB") as rgb:
+        return cv2.warpPerspective(
+            np.asarray(rgb),
             matrix,
             (w, h),
             flags=cv2.INTER_CUBIC,
             borderMode=cv2.BORDER_REPLICATE,
         )
+
+
+def _pad(flat, pixels):
+    import numpy as np
+    from PIL import ImageOps
+
+    rim = np.concatenate((pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1]))
+    color = tuple(map(int, np.median(rim, axis=0)))
+    margin = max(2, min(6, min(flat.size) // 10))
+    return ImageOps.expand(flat, margin, fill=color), margin
+
+
+def supplement_crop(image, box, row):
+    """Use the same 2× scale as the rectangular supplement, with only one resampling pass."""
+    from PIL import Image
+
+    pixels = _warp(image, box, row, 2)
+    with Image.fromarray(pixels) as flat:
+        return _pad(flat, pixels)
+
+
+def _read_line(image, box, row, language, read_crop, *, cross=None):
+    from PIL import Image
+    from .bridge.translator import _chinese
+
+    pixels = _warp(image, box, row, 1)
     with Image.fromarray(pixels) as flat:
         if _chinese(language):
             text, score = local_ocr.read_token(flat)
             if score >= 0.90:
                 return text
-        rim = np.concatenate((pixels[0], pixels[-1], pixels[:, 0], pixels[:, -1]))
-        color = tuple(map(int, np.median(rim, axis=0)))
-        margin = max(2, min(6, h // 10))
-        with ImageOps.expand(flat, margin, fill=color) as padded:
+        padded, margin = _pad(flat, pixels)
+        with padded:
             if cross:
                 return cross.read(padded, box, role="scene", margin=margin, quad=row.corners)
             return read_crop(padded).strip()

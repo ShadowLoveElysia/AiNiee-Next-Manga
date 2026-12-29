@@ -121,7 +121,9 @@ def recognition_revision(ocr, *, edge=False):
         try:
             if detector := _model(PPOCR_V6):
                 paths.append(detector)
-                revisions.append("ppocr-v6-2x-seams-1")
+                revisions.extend(["ppocr-v6-2x-seams-1", "outside-ink-rectification-1"])
+                if ocr == "hayai":
+                    revisions.extend(["dense-review-1", "primary-first-1"])
         except DomainError as exc:
             if exc.code != "MODEL_INVALID":
                 raise
@@ -134,7 +136,9 @@ def recognition_revision(ocr, *, edge=False):
         revisions.extend(["kana-source-1", "crosscheck-3", "review-bindings-1", charspot.mode(), ready])
         if ready:
             revisions.append("charspot-v2-base-cpu-3f3bbaed")
-        revisions.extend(["local-quantity-cells-1", "scene-regions-3", "effect-probe-2", "directional-recrop-1"])
+        revisions.extend(
+            ["local-quantity-cells-1", "scene-regions-3", "effect-probe-3", "directional-recrop-1"]
+        )
         model = hayai.selection()
         revisions.extend([model.revision, os.environ.get("AINIEE_MANGA_DEVICE", "auto")])
         paths.extend(model.files)
@@ -266,7 +270,13 @@ def balloons(image):
     return results
 
 
-def inpaint(original, box, pixels, *, panel=None):
+def _context_axis(start, end, lower, upper):
+    length = min(upper - lower, max(512, end - start + 32))
+    first = min(max(lower, (start + end - length) // 2), upper - length)
+    return first, first + length
+
+
+def inpaint(original, box, pixels, *, panel=None, context=None):
     path = _model("lama")
     if path is None:
         return None
@@ -274,33 +284,49 @@ def inpaint(original, box, pixels, *, panel=None):
 
     x, y, r, b = box
     left, top, right, bottom = panel or (0, 0, *original.size)
-    pad_x, pad_y = max(16, (512 - (r - x)) // 2), max(16, (512 - (b - y)) // 2)
-    area = max(left, x - pad_x), max(top, y - pad_y), min(right, r + pad_x), min(bottom, b + pad_y)
-    with original.crop(area) as crop:
-        rgb = np.asarray(crop.convert("RGB"))
-    side = max(512, *rgb.shape[:2])
+    x0, x1 = _context_axis(x, r, left, right)
+    y0, y1 = _context_axis(y, b, top, bottom)
+    area = x0, y0, x1, y1
+    side = max(512, x1 - x0, y1 - y0)
     if side > 4096:
         raise DomainError("BACKGROUND_COMPLEX", "Split this large repair into smaller regions", 422)
-    frame = Image.fromarray(
-        np.pad(rgb, ((0, side - rgb.shape[0]), (0, side - rgb.shape[1]), (0, 0)), mode="reflect")
-    )
-    pos = x - area[0], y - area[1]
-    mask = Image.new("L", frame.size)
-    mask.paste(Image.fromarray(pixels), pos)
+    with original.crop(area) as crop:
+        rgb = np.asarray(crop.convert("RGB"))
+    pos = x - x0, y - y0
+    if context is None:
+        holes = np.zeros(rgb.shape[:2], np.uint8)
+        holes[y - y0 : b - y0, x - x0 : r - x0] = pixels
+    else:
+        covered, (ox, oy) = context
+        with covered.crop((x0 - ox, y0 - oy, x1 - ox, y1 - oy)) as local:
+            holes = np.asarray(local)
+    # Reflect the holes with the artwork so padding never supplies copies of the lettering.
+    pad = ((0, side - rgb.shape[0]), (0, side - rgb.shape[1]))
+    frame = Image.fromarray(np.pad(rgb, (*pad, (0, 0)), mode="reflect"))
+    mask = Image.fromarray(np.pad(holes, pad, mode="reflect"))
 
     def prepare(inputs):
-        rgb = np.asarray(frame.resize((512, 512)), dtype=np.float32).transpose(2, 0, 1)[None] / 255
+        # Use the same averaging footprint for color and holes. Bicubic RGB
+        # would bleed masked ink into known pixels when reducing large panels.
+        reduced = frame.resize((512, 512), Image.Resampling.BOX)
+        rgb = np.asarray(reduced, dtype=np.float32).transpose(2, 0, 1)[None] / 255
         alpha = (np.asarray(mask.resize((512, 512), Image.Resampling.BOX)) > 0).astype(np.float32)[None, None]
         return {
             node.name: alpha if "mask" in node.name.lower() or node.shape[1] == 1 else rgb for node in inputs
         }
 
-    output = _infer(path, prepare)[0][0]
-    if output.shape[0] == 3:
-        output = output.transpose(1, 2, 0)
-    if not np.isfinite(output).all():
+    outputs = _infer(path, prepare)
+    if not outputs or not isinstance(outputs[0], np.ndarray) or outputs[0].shape != (1, 3, 512, 512):
+        raise DomainError("MODEL_INVALID", "Unexpected LaMa output shape")
+    # The bundled LaMa export accepts normalized inputs and returns byte-scale
+    # values, even for an almost black panel whose maximum is below two.
+    output = outputs[0][0].transpose(1, 2, 0)
+    if (
+        output.dtype not in (np.float32, np.uint8)
+        or not np.isfinite(output).all()
+        or output.min() < -1
+        or output.max() > 256
+    ):
         raise DomainError("MODEL_INVALID", "Invalid inpainting result")
-    if output.max() <= 1.5:
-        output = output * 255
     tile = Image.fromarray(np.clip(output, 0, 255).astype(np.uint8)).resize(frame.size)
     return tile.crop((pos[0], pos[1], pos[0] + r - x, pos[1] + b - y))

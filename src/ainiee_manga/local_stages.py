@@ -104,14 +104,19 @@ def _patch(image, body, *, inpaint):
     instances = highres.detect(image)
     box = body.bounds
     with image.crop(box) as tile:
+        support = highres.support(instances, box)
+        panel = highres.panel_for(instances, box)
         removal = repair.plan(
             tile,
             image,
             box,
             repair.legacy_mask(image, instances),
-            support=highres.support(instances, box),
+            support=support,
             offset=body.mask_dilation_offset,
         )
+        if support is not None and body.mask_dilation_offset >= repair.DEFAULT_OFFSET:
+            repair.refine_texture(tile, removal, original=image, box=box, panel=panel)
+        repair.protect_alpha(tile, removal.mask)
         patch = Patch(
             page_revision=body.expected_revision,
             bounds=box,
@@ -126,7 +131,7 @@ def _patch(image, body, *, inpaint):
                 box,
                 removal,
                 lambda: None,
-                panel=highres.panel_for(instances, box),
+                panel=panel,
             )
             patch.image_png = _encode(tile)
         return patch

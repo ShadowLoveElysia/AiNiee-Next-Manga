@@ -218,6 +218,7 @@ class PageChecks:
         if not lines or len(lines) > 32 or not self.attempt(item, "readback"):
             return False
         vertical = plan.get("direction") == "vertical"
+        resized = False
         for line in lines:
             self.checkpoint()
             with image.crop(line["ink"]) as crop:
@@ -227,10 +228,23 @@ class PageChecks:
                     else:
                         parts = local_ocr.recognize(padded, "", self.checkpoint, for_layout=False).items
                         seen = "".join(part.source_text for part in parts)
-            if not seen or _printed_text(seen.strip(), vertical=vertical) != _printed_text(
-                visible_text(item.target_text, line), vertical=vertical
-            ):
-                return False
+                expected = _printed_text(visible_text(item.target_text, line), vertical=vertical)
+                if seen and _printed_text(seen.strip(), vertical=vertical) == expected:
+                    continue
+                # Give tight, small glyphs a proportional border on the last local pass.
+                # Only an exact reread of the final pixels can clear a discrepancy.
+                if not enhanced or max(crop.size) > 1024 or crop.width * crop.height > 160_000:
+                    return False
+                if not resized and not self.attempt(item, "readback"):
+                    return False
+                resized = True
+                margin = max(5, min(15, round(plan["size"] * 0.32)))
+                with ImageOps.expand(crop, margin, fill="white") as padded:
+                    size = (padded.width * 2, padded.height * 2)
+                    with padded.resize(size, Image.Resampling.LANCZOS) as enlarged:
+                        seen = hayai.read_crop(enlarged)
+                if not seen or _printed_text(seen.strip(), vertical=vertical) != expected:
+                    return False
         return True
 
 

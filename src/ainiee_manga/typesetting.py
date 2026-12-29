@@ -103,7 +103,7 @@ def _choose(text: str, *, bold=False, style="", bundled=False):
     raise DomainError("FONT_MISSING", "No local font covers this text", 422)
 
 
-def _bands(mask, inner, vertical, step, gap, count, shift, *, measured):
+def _bands(mask, inner, vertical, step, gap, count, shift, *, full_span):
     """Intersect every scanline in a band around the same alignment axis."""
     import numpy as np
 
@@ -124,7 +124,7 @@ def _bands(mask, inner, vertical, step, gap, count, shift, *, measured):
         a, z = np.flatnonzero(~valid[:center]), np.flatnonzero(~valid[center:])
         left = int(a[-1]) + 1 if len(a) else 0
         right = int(z[0]) + center if len(z) else len(valid)
-        if vertical and measured:
+        if full_span:
             if right - left < 3:
                 return []
             lines.append((left + 1, pos, right - left - 2))
@@ -147,7 +147,12 @@ def _column_head(rows, bands, measure):
     return head, min(head - first, last - head), abs(head - ideal)
 
 
-def _break_lines(paragraph, measure, frame, step, gap, size, contour, prefer_columns=False):
+def _column_widths(bands):
+    head = max(a for a, _, _ in bands)
+    return [a + span - head for a, _, span in bands]
+
+
+def _break_lines(paragraph, measure, frame, step, gap, size, contour, prefer_columns=False, *, expand=False):
     x, y, w, h = frame
     vertical = paragraph.vertical
     if vertical:
@@ -165,22 +170,22 @@ def _break_lines(paragraph, measure, frame, step, gap, size, contour, prefer_col
         return (score, rows, bands[::-1] if vertical else bands)
     mask, inner = contour
     dialogue = vertical and paragraph.dialogue and paragraph.measured
+    full_span = (vertical and paragraph.measured) or expand
     best = None
     minimum = max(1, int(measure(0, len(paragraph.units)) // w))
     for count in range(minimum, min(limit, minimum + 8) + 1):
         if best and count >= best[0]:
             break
         offset = max(1, size // 4)
-        shifts = (0, -offset, offset, -2 * offset, 2 * offset) if dialogue else (0, -offset, offset)
+        shifts = (0, -offset, offset, -2 * offset, 2 * offset) if dialogue or expand else (0, -offset, offset)
         for shift in shifts:
-            bands = _bands(mask, inner, vertical, step, gap, count, shift, measured=paragraph.measured)
+            bands = _bands(mask, inner, vertical, step, gap, count, shift, full_span=full_span)
             if not bands:
                 continue
             # A vertical paragraph has one shared head. Reserve it while
             # solving the breaks, before picking the best layout.
-            if vertical and paragraph.measured:
-                head = max(a for a, _, _ in bands)
-                widths = [a + span - head for a, _, span in bands]
+            if vertical and full_span:
+                widths = _column_widths(bands)
             else:
                 widths = [span for _, _, span in bands]
             result = paragraph.wrap(measure, widths, exact=True, emergency=size == 7)
@@ -481,6 +486,18 @@ def _column_offset(mask, lines, box, size):
     return (int(xs[col]), int(ys[row])) if np.isfinite(score[row, col]) else (0, 0)
 
 
+def move_ink(alpha, dx, dy):
+    """Translate a prevalidated glyph layer and its measured editor coordinates together."""
+    bounds = alpha.getbbox()
+    with alpha.crop(bounds) as ink:
+        alpha.paste(0, bounds)
+        alpha.paste(ink, (bounds[0] + dx, bounds[1] + dy))
+    for line in alpha.info["lines"]:
+        x, y = line["origin"]
+        a, t, r, b = line["ink"]
+        line.update(origin=(x + dx, y + dy), ink=(a + dx, t + dy, r + dx, b + dy))
+
+
 def _center_ink(alpha, mask, *, columns=False):
     """Move the ink and editor hit boxes together, keeping all chosen breaks."""
     import numpy as np
@@ -510,15 +527,30 @@ def _center_ink(alpha, mask, *, columns=False):
             if not mask[t + dy - 1 : b + dy + 1, a + dx - 1 : r + dx + 1].all():
                 break
         else:
-            ink = alpha.crop((left, top, right, bottom))
-            alpha.paste(0, (left, top, right, bottom))
-            alpha.paste(ink, (left + dx, top + dy))
-            for line in lines:
-                x, y = line["origin"]
-                a, t, r, b = line["ink"]
-                line.update(origin=(x + dx, y + dy), ink=(a + dx, t + dy, r + dx, b + dy))
+            move_ink(alpha, dx, dy)
             return
         dx, dy = int(dx / 2), int(dy / 2)
+
+
+def _balance_pair(paragraph, path, bounds, plan, best):
+    """Refine the chosen pair only after sizing so one break cannot change the page median."""
+    size = best.info["font_size"]
+    _, rows, bands = plan
+    metrics = _metrics(paragraph, path, size, False)
+    balanced = paragraph.wrap(metrics[1], _column_widths(bands), exact=True, selected_pair=True)
+    if (
+        not balanced
+        or rows == balanced[1]
+        or paragraph.break_quality(balanced[1]) > paragraph.break_quality(rows)
+    ):
+        return best
+    if _column_head(balanced[1], bands, metrics[1])[1] < 0.18 * size:
+        return best
+    result = _draw(paragraph, path, size, bounds, metrics, (*balanced, bands))
+    if result is None:
+        return best
+    best.close()
+    return result
 
 
 def lettering(
@@ -596,6 +628,10 @@ def lettering(
             leading = round(size * 1.20) - metrics[0]
         gap = max(1, leading + spacing)
         plan = _break_lines(paragraph, metrics[1], frame, metrics[0], gap, size, contour, prefer_columns)
+        # Adapted from Amster-Ilvil/Folirina, ocr_review_lettering.py (MIT, see LICENSE.Folirina).
+        # Try each band's full safe span before shrinking. Measured columns already use it.
+        if not plan and contour and paragraph.dialogue and not (vertical and paragraph.measured):
+            plan = _break_lines(paragraph, metrics[1], frame, metrics[0], gap, size, contour, expand=True)
         if plan and source_gap > 0.2 and not spacing and len(plan[1]) == 2:
             wider = round(size * min(0.32 if paragraph.dialogue else 0.45, source_gap))
             if wider > gap:
@@ -625,7 +661,7 @@ def lettering(
         if alpha:
             if best:
                 best.close()
-            best = alpha
+            best, chosen = alpha, plan
             quality = candidate
             low = size + 1
         else:
@@ -649,9 +685,19 @@ def lettering(
                 improves = candidate < quality and (candidate[:-1] < quality[:-1] or size >= largest * 0.94)
                 if improves and not (prefer_columns and len(plan[1]) == 1):
                     best.close()
-                    best, quality = alpha, candidate
+                    best, quality, chosen = alpha, candidate, plan
                 else:
                     alpha.close()
+    if (
+        balance
+        and contour
+        and vertical
+        and paragraph.dialogue
+        and len(chosen[1]) == 2
+        and 9 <= paragraph.content[-1] <= 16
+        and not paragraph.pauses
+    ):
+        best = _balance_pair(paragraph, path, bounds, chosen, best)
     best.info["fit_size"] = largest
     if balance and paragraph.chinese and contour and not paragraph.align_left:
         _center_ink(best, contour[0], columns=vertical and paragraph.dialogue)

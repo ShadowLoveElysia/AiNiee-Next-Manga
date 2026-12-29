@@ -15,6 +15,7 @@ from .ocr_text import JAPANESE, japanese
 _LINE_ASPECT = 1.25
 _JAPANESE = JAPANESE
 _SINGLE_LINE_IOU = 0.70
+MAX_EFFECT_PROBES = 6
 _BULLETS = "・·●•▪"
 _LIST_PREFIX = re.compile(r"^[・·●•▪][㐀-鿿](?:入り|風|味|付き|添え|仕立て)")
 
@@ -334,7 +335,61 @@ def _effect_line(art, lines):
     return score, best
 
 
-def effect_probes(size, instances, rows, *, limit=6, eligible=None, checkpoint=None, glyphs=()):
+def _independent_effect(size, instances, rows, effect, line, prior):
+    """A second label needs its own ink, outside the line already attributed to its neighbour."""
+    from .ocr_review import _line_mask, protected_bounds
+    from .region_review import _shared_ink
+
+    art = effect.bounds
+    neighbors = [(a, b) for a, b in prior if highres._overlap(art, b)]
+    if len(neighbors) != 1:
+        return False
+    parent, used = neighbors[0]
+    if not any(it.role == "sfx" and it.bounds == parent and it.mask is not None for it in instances):
+        return False
+    common = highres._overlap(line, used)
+    if not 0 < common < 0.5 * min(highres._area(line), highres._area(used)):
+        return False
+    panel = highres.panel_for(instances, art)
+    if not panel or highres.panel_for(instances, parent) != panel:
+        return False
+    bounds = protected_bounds(art, line)
+    if highres._overlap(panel, bounds) < 0.90 * highres._area(bounds):
+        return False
+    for region in instances:
+        if region is effect or not highres._overlap(region.bounds, bounds):
+            continue
+        if region.role == "panel" and region.bounds == panel:
+            continue
+        if region.role != "sfx" or region.bounds != parent:
+            return False
+    quads = [quad for box, _, quad in rows if box == line]
+    if len(quads) != 1 or any(
+        box not in (line, used) and highres._overlap(bounds, box) for box, _, _ in rows
+    ):
+        return False
+    try:
+        import cv2
+    except ImportError:
+        return False
+    try:
+        polygon = _line_mask(size, line, quads[0])
+    except (cv2.error, ImportError, ValueError):
+        return False
+    if polygon is None:
+        return False
+    with polygon:
+        x, y = line[:2]
+        free = highres.Instance("text", line, None, polygon)
+        if _shared_ink(effect, [free]) < 0.65:
+            return False
+        polygon.paste(0, (used[0] - x, used[1] - y, used[2] - x, used[3] - y))
+        return _shared_ink(effect, [free]) >= 0.35 and _shared_ink(free, [effect]) >= 0.10
+
+
+def effect_probes(
+    size, instances, rows, *, limit=MAX_EFFECT_PROBES, eligible=None, checkpoint=None, glyphs=()
+):
     """Rank local read-only SFX probes. Neither the crop nor its scale grants erasure."""
     from math import hypot
 
@@ -346,7 +401,8 @@ def effect_probes(size, instances, rows, *, limit=6, eligible=None, checkpoint=N
         x, y, r, b = box
         return 0 <= x < r <= width and 0 <= y < b <= height
 
-    effects = [it.bounds for it in instances if it.role == "sfx" and valid(it.bounds)]
+    regions = [it for it in instances if it.role == "sfx" and valid(it.bounds)]
+    effects = [it.bounds for it in regions]
     if not effects:
         return []
     lines = sorted({tuple(box) for box, _, _ in rows if valid(box)})
@@ -354,11 +410,15 @@ def effect_probes(size, instances, rows, *, limit=6, eligible=None, checkpoint=N
     line_pitch = _bubble_pitch(lines, bubbles, effects)
     glyph_pitch = _bubble_pitch((), bubbles, effects, glyphs) if glyphs else None
     ranked = []
-    for index, art in enumerate(effects):
+    unresolved = []
+    for index, effect in enumerate(regions):
+        art = effect.bounds
         if checkpoint and index % 16 == 0:
             checkpoint()
         match = _effect_line(art, lines)
         if not match:
+            if effect.mask is not None:
+                unresolved.append(effect)
             continue
         score, line = match
         if eligible is not None and not eligible(line):
@@ -394,7 +454,28 @@ def effect_probes(size, instances, rows, *, limit=6, eligible=None, checkpoint=N
             continue
         result.append((art, line))
         if len(result) >= limit:
-            break
+            return result
+    if not result or not unresolved:
+        return result
+
+    # Only remove rows with an existing owner. Ambiguous unassigned neighbours remain a veto.
+    used = {line for _, line in result}
+    remaining = [line for line in lines if line not in used]
+    for index, effect in enumerate(unresolved):
+        if checkpoint and index % 16 == 0:
+            checkpoint()
+        if not any(highres._overlap(effect.bounds, line) for line in used):
+            continue
+        match = _effect_line(effect.bounds, remaining)
+        if not match or match[0] < _SINGLE_LINE_IOU:
+            continue
+        line = match[1]
+        if eligible is not None and not eligible(line):
+            continue
+        if _independent_effect(size, instances, rows, effect, line, result):
+            result.append((effect.bounds, line))
+            if len(result) >= limit:
+                break
     return result
 
 

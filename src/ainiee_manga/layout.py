@@ -8,12 +8,14 @@ from .typesetting import SourceTypography, lettering
 from .vision_models import balloons
 from .strips import plan_strips, iter_strips
 
+_MAX_SHARED_ITEMS = 12
+
 
 def _contains(rect, x, y):
     return rect[0] <= x < rect[2] and rect[1] <= y < rect[3]
 
 
-def _inscribed(mask, anchor, corners, paper):
+def _inscribed(mask, anchor, corners, paper, *, split=False):
     import cv2
     import numpy as np
 
@@ -38,26 +40,42 @@ def _inscribed(mask, anchor, corners, paper):
     safe[gray < min(160, background - 48)] = 0
     if not safe[y, x]:
         return None
+    best = _inner_box(safe, x, y, split)
+    if split:
+        other = _inner_box(safe.T, y, x, split)
+        if other and (not best or _area(other) > _area(best)):
+            best = other[1], other[0], other[3], other[2]
+    if not best:
+        return None
+    return tuple(v + corners[i % 2] for i, v in enumerate(best)), safe
+
+
+def _inner_box(safe, x, y, split):
+    import numpy as np
+
+    h, w = safe.shape
     row = safe[:, x]
     before, after = np.flatnonzero(~row[:y].astype(bool)), np.flatnonzero(~row[y:].astype(bool))
     top, bottom = (int(before[-1]) + 1 if len(before) else 0), (int(after[0]) + y if len(after) else h)
     best = None
     for fraction in (1, 0.92, 0.84, 0.76, 0.68, 0.60, 0.52):
         margin = round((bottom - top) * (1 - fraction) / 2)
-        t, b = top + margin, bottom - margin
-        if b - t < 10 or not t <= y < b:
-            continue
-        valid = safe[t:b].all(axis=0)
-        a, z = np.flatnonzero(~valid[:x]), np.flatnonzero(~valid[x:])
-        left, right = (int(a[-1]) + 1 if len(a) else 0), (int(z[0]) + x if len(z) else w)
-        if right - left < 10:
-            continue
-        box = (left, t, right, b)
-        if not best or (right - left) * (b - t) > best[0]:
-            best = ((right - left) * (b - t), box)
-    if not best:
-        return None
-    return tuple(v + corners[i % 2] for i, v in enumerate(best[1])), safe
+        height = bottom - top - 2 * margin
+        starts = [top + margin]
+        if split:
+            # A diagonal neck can pull the midpoint away from the body of the balloon.
+            starts.append(max(top, min(y - height // 2, bottom - height)))
+        for t in starts:
+            b = t + height
+            if height < 10 or not t <= y < b:
+                continue
+            valid = safe[t:b].all(axis=0)
+            a, z = np.flatnonzero(~valid[:x]), np.flatnonzero(~valid[x:])
+            left, right = (int(a[-1]) + 1 if len(a) else 0), (int(z[0]) + x if len(z) else w)
+            box = (left, t, right, b)
+            if right - left >= 10 and (not best or _area(box) > _area(best)):
+                best = box
+    return best
 
 
 def _balloons(original, checkpoint, instances):
@@ -78,11 +96,50 @@ def _balloons(original, checkpoint, instances):
                 yield (x, y + part.top, r, b + part.top), mask, (part.keep_top, part.keep_bottom)
 
 
+def _contour_rooms(outer, mask, selected):
+    """Separate touching balloons only when each dialogue owns a distinct core."""
+    if not 2 <= len(selected) <= _MAX_SHARED_ITEMS or any(
+        item.locked or item.layout or item.block_type != "dialogue" for item, _, _ in selected
+    ):
+        return None
+    import cv2
+    import numpy as np
+
+    # Adapted from KeeE-dor/manga-remake-ui, scripts/layout/mask.py
+    # (_extract_bubble_rooms and _split_touching_bubble, MIT, see LICENSE.manga-remake-ui).
+    x, y = outer[:2]
+    centers = [(cy - y, cx - x) for _, cx, cy in selected]
+    clearance = cv2.distanceTransform(np.pad(mask, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    # Leave a quarter of the shallowest anchor's clearance inside its core.
+    inset = 0.75 * min(clearance[pt] for pt in centers)
+    owners = cv2.distanceTransformWithLabels(
+        (clearance <= inset).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_CCOMP
+    )[1]
+    labels = [int(owners[pt]) for pt in centers]
+    if len(set(labels)) != len(selected) or owners.max() != len(selected):
+        return None
+    owners[mask == 0] = 0
+    rooms = []
+    for row, label in zip(selected, labels, strict=True):
+        box = row[0].approx_bbox
+        a, t, r, b = box
+        if _intersection(outer, box) != box or not np.all(owners[t - y : b - y, a - x : r - x] == label):
+            return None
+        part = cv2.compare(owners, label, cv2.CMP_EQ)
+        # Nearest-core assignment can pick up disconnected scraps of a detector mask.
+        seed = row[1] - x, row[2] - y
+        _, _, _, (left, top, width, height) = cv2.floodFill(part, None, seed, 1)
+        bounds = (x + left, y + top, x + left + width, y + top + height)
+        connected = cv2.compare(part[top : top + height, left : left + width], 1, cv2.CMP_EQ)
+        rooms.append((bounds, connected, row))
+    return rooms
+
+
 def _rooms(outer, mask, selected):
     """Split shared balloons only along gaps that keep both source boxes intact."""
     if len(selected) == 1:
         yield outer, mask, selected[0]
-    elif 1 < len(selected) <= 12:
+    elif 1 < len(selected) <= _MAX_SHARED_ITEMS:
         cuts = []
         for axis in (0, 1):
             ordered = sorted(selected, key=lambda row: row[0].approx_bbox[axis])
@@ -114,6 +171,29 @@ def _covers_text(bounds, shape, box):
     return np.count_nonzero(shape[t - y : b - y, a - x : r - x]) >= 0.10 * _area(box)
 
 
+def _room_areas(clean, rooms, pending, checkpoint, *, split=False):
+    import cv2
+
+    areas = {}
+    for outer, mask, (item, cx, cy) in rooms:
+        if item.item_id not in pending:
+            continue
+        checkpoint()
+        x, y = outer[:2]
+        with clean.crop(outer) as paper:
+            inside = _inscribed(mask, (cx - x, cy - y), outer, paper, split=split)
+        if not inside:
+            continue
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        outline = []
+        if contours:
+            curve = max(contours, key=cv2.contourArea)
+            simplified = cv2.approxPolyDP(curve, max(1, cv2.arcLength(curve, True) * 0.006), True)
+            outline = [(int(a) + x, int(b) + y) for a, b in simplified.reshape(-1, 2)[:160]]
+        areas[item.item_id] = (outer, inside[0], outline, inside[1])
+    return areas
+
+
 def plan_areas(clean, original, items, checkpoint, *, instances=None, outside=None):
     areas = {}
     centers = []
@@ -133,24 +213,18 @@ def plan_areas(clean, original, items, checkpoint, *, instances=None, outside=No
                 observed.add(it.item_id)
                 if _covers_text(bounds, shape, it.approx_bbox):
                     covered.add(it.item_id)
-        for outer, mask, (item, cx, cy) in _rooms(bounds, shape, selected):
+        pending = {it.item_id for it, _, cy in selected if start <= cy < end and it.item_id not in areas}
+        if not pending:
+            continue
+        rooms = None
+        if len(pending) == len(selected) and len(selected) > 1:
             checkpoint()
-            key = item.item_id
-            if key in areas or not start <= cy < end:
-                continue
-            x, y = outer[:2]
-            with clean.crop(outer) as paper:
-                inside = _inscribed(mask, (cx - x, cy - y), outer, paper)
-            if inside:
-                import cv2
-
-                contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                outline = []
-                if contours:
-                    curve = max(contours, key=cv2.contourArea)
-                    simplified = cv2.approxPolyDP(curve, max(1, cv2.arcLength(curve, True) * 0.006), True)
-                    outline = [(int(a) + x, int(b) + y) for a, b in simplified.reshape(-1, 2)[:160]]
-                areas[key] = (outer, inside[0], outline, inside[1])
+            rooms = _contour_rooms(bounds, shape, selected)
+        planned = _room_areas(clean, rooms, pending, checkpoint, split=True) if rooms else {}
+        # Keep the whole group on one partition if a core fails the clean-paper check.
+        if planned.keys() != pending:
+            planned = _room_areas(clean, _rooms(bounds, shape, selected), pending, checkpoint)
+        areas.update(planned)
     if outside is not None:
         # A failed inset or a missing detector is not evidence of an exterior note.
         outside.update(observed - covered)
@@ -270,6 +344,17 @@ def _auto_direction(item, hint, language):
         and target not in {"ja", "zh", "japanese", "chinese", "traditional chinese", "日本語", "中文"}
     ):
         return "horizontal"
+    # In short reactions a row of spaced dots can look like several tall, narrow glyphs.
+    elif (
+        hint == "vertical"
+        and item.block_type == "dialogue"
+        and not (item.locked or item.layout)
+        and 0 < len(letters) <= 2
+        and cjk
+        and original[2] - original[0] >= 2 * (original[3] - original[1])
+        and any(c in item.target_text for c in "…⋯!?！？")
+    ):
+        return "horizontal"
     elif hint != "auto":
         return hint
     elif original[3] - original[1] >= 1.2 * (original[2] - original[0]):
@@ -312,6 +397,7 @@ def fit(
     *,
     language="",
     page_size=None,
+    trial_size=None,
     source=None,
     lettering_options=None,
     outside=False,
@@ -344,6 +430,8 @@ def fit(
         source = None
     if page_size is not None:
         preferred = min(preferred or page_size, page_size)
+    if trial_size is not None and auto_dialogue and not style:
+        preferred = trial_size
     if inset and not region and automatic:
         x, y, r, b = inset
     if style:

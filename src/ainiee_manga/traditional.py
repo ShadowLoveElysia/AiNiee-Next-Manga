@@ -1,5 +1,6 @@
 """Generate a clean plate and local lettering without sending a page to an image service."""
 
+from contextlib import nullcontext
 from io import BytesIO
 
 from PIL import Image, ImageStat
@@ -81,9 +82,12 @@ def _repair(
     box,
     detected=None,
     *,
+    clean,
+    instances,
     support=None,
     checkpoint=lambda: None,
     panel=None,
+    protected=(),
     checks=None,
     item=None,
 ):
@@ -97,19 +101,50 @@ def _repair(
             note=bool(item and item.tone == "手写"),
             safe_note=bool(checks and checks.enabled and item and not item.locked and not item.layout),
         )
+        if checks:
+            checks.clean_edges(item, tile, removal, support)
+        # Keep the lettering style independent of the chosen background repair.
+        textured = removal.mode != "solid"
+        automatic = support is not None and not (item and (item.locked or item.layout or item.is_mark))
+        if automatic:
+            repair.refine_texture(tile, removal, original=original, box=box, panel=panel)
     except DomainError as exc:
         if item:
             exc.details.setdefault("item_id", item.item_id)
         raise
-    if checks:
-        checks.clean_edges(item, tile, removal, support)
+    if automatic and checks and checks.enabled and item:
+        from .region_review import _effect_conflict
+
+        patch = repair.edge_patch(original, box, removal, support, panel)
+        if patch is not None:
+            bounds, mask = patch
+            if _effect_conflict(instances or (), box, bounds, mask):
+                mask.close()
+            else:
+                box, removal.mask = bounds, mask
+    if protected:
+        from .quality import _intersection
+
+        # Exclude retained artwork from the repair itself, including the mask sent to LaMa.
+        x, y = box[:2]
+        for bounds in protected:
+            if overlap := _intersection(box, bounds):
+                a, t, r, b = overlap
+                removal.mask.paste(0, (a - x, t - y, r - x, b - y))
     try:
-        repair.apply(tile, original, box, removal, checkpoint, panel=panel)
+        with (
+            removal.mask,
+            nullcontext(tile) if tile.size == removal.mask.size else original.crop(box) as area,
+        ):
+            repair.apply(area, original, box, removal, checkpoint, panel=panel)
+            clean.paste(area, box, removal.mask)
+            if checks:
+                checks.allowed.paste(255, box, removal.mask)
     except DomainError as exc:
         if item and exc.code == "BACKGROUND_COMPLEX":
             exc.details.setdefault("item_id", item.item_id)
         raise
-    return removal.ink, removal.em, removal.mode != "solid", removal.mask
+    return removal.ink, removal.em, textured
 
 
 def compose_page(
@@ -296,17 +331,24 @@ def _visual_review(run, page, original, result, printed, checks, local, language
     return local
 
 
-def _compose_with_fallback(run, page, original, check):
+def _compose_with_fallback(run, page, original, check, *, alternate=None, preserve=()):
     """Retry only local, item-scoped failures. A skipped box remains part of the saved script."""
     from .autocheck import PageChecks
     from .chinese import lettering_items
     from .margins import keep
+    from .models import LayoutStyle
     from .ocr_decisions import unread_regions
 
     mode = run.job.options.traditional
     unread = tuple(unread_regions(run.project, page).values())
     items = list(lettering_items(page.script.items, run.metadata, mode.lettering))
-    skipped = {}
+    skipped = dict.fromkeys(preserve, "text_mismatch")
+    for index, item in enumerate(items):
+        if item.item_id in skipped:
+            items[index] = item.model_copy(update={"keep_original": True})
+        elif alternate and item.item_id in alternate:
+            style = LayoutStyle(direction=alternate[item.item_id])
+            items[index] = item.model_copy(update={"layout": style})
     while True:
         plan = {}
         checks = PageChecks(original.size, mode.auto_repair, check)
@@ -337,7 +379,12 @@ def _compose_with_fallback(run, page, original, check):
             if index is None:
                 raise
             it = items[index]
-            if it.locked or it.layout or keep(it, original.size) or it.mark_translated:
+            if (
+                it.locked
+                or (it.layout and not (alternate and key in alternate))
+                or keep(it, original.size)
+                or it.mark_translated
+            ):
                 raise
             items[index] = it.model_copy(update={"keep_original": True})
             if all(keep(i, original.size) for i in items):
@@ -360,6 +407,11 @@ def _compose_with_fallback(run, page, original, check):
                     checks.notes = []
         for key, reason in skipped.items():
             checks.issues[key].extend(["partial_lettering", reason])
+        for key in preserve:
+            checks.attempts[key].append("source_retained")
+        for key in alternate or ():
+            if key not in skipped:
+                checks.repairs[key].append("direction")
         for it in items:
             if keep(it, original.size):
                 checks.allowed.paste(0, it.approx_bbox)
@@ -367,6 +419,26 @@ def _compose_with_fallback(run, page, original, check):
             checks.repairs[key].append("shorten")
         effective = page.model_copy(update={"script": page.script.model_copy(update={"items": items})})
         return output, plan, checks, archive, effective
+
+
+def _readback_failures(mode, page, report, plan):
+    """Only unlocked automatic items can be retried. Never relax a page-level safety check."""
+    from .autocheck import BLOCKING
+
+    if (
+        not mode.auto_repair
+        or mode.workflow == "manual"
+        or mode.visual_check
+        or BLOCKING.intersection(report.issues) != {"source_retained"}
+    ):
+        return set()
+    failed = {key for key, flags in report.item_issues.items() if "source_retained" in flags}
+    if not failed.issubset(plan) or len(failed) > 8:
+        return set()
+    for item in page.script.items:
+        if item.item_id in failed and (item.locked or item.layout or item.is_mark or item.mark_translated):
+            return set()
+    return failed
 
 
 def render_traditional(run, page, conflicts=()):
@@ -380,53 +452,71 @@ def render_traditional(run, page, conflicts=()):
     def check():
         journal.checkpoint(job)
 
-    job.stage = "typeset"
-    journal.save(job)
     with working(run.project, page.source) as original:
         if all(keep(it, original.size) for it in page.script.items):
             return {"state": "preserved", "script_hash": page.script_hash}
-        output, plan, checks, archive, effective = _compose_with_fallback(run, page, original, check)
-        clean, result, textured, printed = output
-        with clean, result:
-            check()
-            job.stage = "proofread"
+        alternate = {}
+        preserve = set()
+        while True:
+            job.stage = "typeset"
             journal.save(job)
-            report = _inspect_render(
-                original,
-                result,
-                effective,
-                plan,
-                printed,
-                checks,
-                language,
-                mode.ocr == "hayai",
-                conflicts,
-                run,
+            output, plan, checks, archive, effective = _compose_with_fallback(
+                run, page, original, check, alternate=alternate, preserve=preserve
             )
-            check()
-            plate = ingest_asset(run.project, BytesIO(_png(clean)))
-            asset = ingest_asset(run.project, BytesIO(_png(result)))
-            check()
-            _, candidate = _register(run, page, asset, clean_plate=plate.id, ink=archive.items)
-            blocked = bool(BLOCKING.intersection(report.issues))
-            journal.report(
-                job,
-                1,
-                {
+            clean, result, textured, printed = output
+            with clean, result:
+                check()
+                job.stage = "proofread"
+                journal.save(job)
+                report = _inspect_render(
+                    original,
+                    result,
+                    effective,
+                    plan,
+                    printed,
+                    checks,
+                    language,
+                    mode.ocr == "hayai",
+                    conflicts,
+                    run,
+                )
+                failed = _readback_failures(mode, page, report, plan)
+                if failed and not preserve:
+                    if not alternate and mode.direction == "auto":
+                        alternate = {
+                            key: "horizontal" if plan[key]["direction"] == "vertical" else "vertical"
+                            for key in failed
+                            if plan[key].get("balloon")
+                        }
+                        if alternate:
+                            continue
+                    if len(failed) < len(plan):
+                        preserve = failed
+                        continue
+                check()
+                plate = ingest_asset(run.project, BytesIO(_png(clean)))
+                asset = ingest_asset(run.project, BytesIO(_png(result)))
+                check()
+                _, candidate = _register(run, page, asset, clean_plate=plate.id, ink=archive.items)
+                blocked = bool(BLOCKING.intersection(report.issues))
+                journal.report(
+                    job,
+                    1,
+                    {
+                        "candidate_id": candidate.id,
+                        "script_hash": page.script_hash,
+                        "layout": plan,
+                        "textured": textured,
+                        "repair_attempts": dict(checks.attempts),
+                        **({"note_bounds": checks.notes} if checks.notes else {}),
+                        "repairs": dict(checks.repairs),
+                        **report.model_dump(),
+                    },
+                )
+                return {
+                    "state": "automatic" if report.passed and mode.workflow != "manual" else "needs_review",
                     "candidate_id": candidate.id,
-                    "script_hash": page.script_hash,
-                    "layout": plan,
-                    "textured": textured,
-                    "repair_attempts": dict(checks.attempts),
-                    **({"note_bounds": checks.notes} if checks.notes else {}),
-                    "repairs": dict(checks.repairs),
-                    **report.model_dump(),
-                },
-            )
-            return {
-                "state": "automatic" if report.passed and mode.workflow != "manual" else "needs_review",
-                "candidate_id": candidate.id,
-                "issues": report.issues,
-                "qa_passed": report.passed,
-                "blocked": blocked,
-            }
+                    "issues": report.issues,
+                    "qa_passed": report.passed,
+                    "blocked": blocked,
+                }

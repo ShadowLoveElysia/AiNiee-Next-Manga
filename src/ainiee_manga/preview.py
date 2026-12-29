@@ -13,6 +13,7 @@ from .errors import DomainError
 from .jobs import exclusive
 from .layers import prepare, lettering_layers, flatten
 from .margins import keep
+from .repair import patch_bounds
 from .models import SetScript, Model, PageScript, Revision, Id, LetteringOptions, LayerManifest
 from .planning import stale_pages, validate_positions
 from .rendering import working, _png, InkArchive
@@ -75,10 +76,10 @@ def _paper(project, page, items, auto_repair=False):
             ),
             None,
         )
-    versions = tuple(str(_model(k) or "") for k in (HIGHRES, "ctd", "bubble-seg", "lama"))
+    versions = {k: str(_model(k) or "") for k in (HIGHRES, "ctd", "bubble-seg", "lama")}
+    check_edits = auto_repair or versions[HIGHRES] or versions["bubble-seg"]
     editable = [
-        (it.locked, bool(it.layout), it.block_type, it.source_text) if auto_repair or versions[0] else None
-        for it in items
+        (it.locked, bool(it.layout), it.block_type, it.source_text) if check_edits else None for it in items
     ]
     key = digest([page.source.id, geometry, versions, plate_id, auto_repair, editable, unread])
     checks = PageChecks(dims, True, lambda: None) if auto_repair else None
@@ -123,8 +124,9 @@ def preview(project, page_id, body):
     if key != body.paper_key:
         for item in items:
             if item.item_id in paper.styles:
-                with paper.clean.crop(item.approx_bbox) as patch:
-                    patches.append({"bounds": item.approx_bbox, "image": _encode(patch)})
+                bounds = patch_bounds(item.approx_bbox, paper.clean.size)
+                with paper.clean.crop(bounds) as patch:
+                    patches.append({"bounds": bounds, "image": _encode(patch)})
     for name, record, tile in lettering_layers(
         paper, items, "auto", lambda: None, language=metadata.target_language
     ):

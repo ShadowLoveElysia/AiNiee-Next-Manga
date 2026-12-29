@@ -100,7 +100,11 @@ $first = $volume.pages[0]
 
 普通对白按分格、气泡、文字块处理，拟声词只列为检测结果。工程首页、末页和有较大气泡外文字块的页面会用本地 RapidOCR 复核横向行框。连续至少三行且间距稳定时，Hayai 逐行识别，结果保留换行并归入同一文字块。此处借鉴 [MTU 的分行检测](https://github.com/hgmzhn/manga-translator-ui/blob/6f285bbd9a8d4ea80d046240a36f1fa420f4a808/manga_translator/detection/default.py)，采用现有识别组件。不会因此启用云端识图。属性列表优先横排，组合数值、加成和等级标记尽量保持完整。手动方向、字号和排字区优先。
 
-清字和排版共用检测结果。清字优先填纯色或延续网点，复杂背景按遮罩连通块取原图上下文，局部插值或使用已安装的 LaMa，仅回贴遮罩内像素。共用气泡的文字块有明确空隙时分配独立排字区。至少三处自动对白有安全区时，参考实测可容字号中位数协调接近的字号。已有候选的清字底图仍按原有条件复用。
+清字和排版共用检测结果。清字优先填纯色或延续网点，复杂背景按遮罩连通块取原图上下文，局部插值或使用已安装的 LaMa，仅回贴遮罩内像素。至少三处自动对白有安全区时，参考实测可容字号中位数协调接近的字号。已有候选的清字底图仍按原有条件复用。
+
+连体气泡的自动对白排版改编自 [KeeE-dor / manga-remake-ui 的气泡分区算法](https://github.com/KeeE-dor/manga-remake-ui/blob/010d393bcb66e65f26c13fddfd805f0c8dc5ad2b/scripts/layout/mask.py#L186-L248)（[MIT 许可](LICENSE.manga-remake-ui)）。排版时按文字框中心到泡壁的距离收缩轮廓，再把原轮廓内的像素分给最近的核心区。每个核心区须对应一个完整的原文字框，并通过清字底图的安全检查。遇到手动排版、锁定、归属不明或安全区不足时，仍沿原文字框之间的空隙切分。分区只影响排字位置，不扩大清字范围。
+
+异形气泡的自动中文对白参考 [Amster-Ilvil / Folirina 的逐行安全范围](https://github.com/Amster-Ilvil/Folirina/blob/2684955bf46d2adde3a7d7a1ac0f6c937146c26e/src/manga_hd_transfer/ocr_review_lettering.py#L574-L622)和[竖排试位](https://github.com/Amster-Ilvil/Folirina/blob/2684955bf46d2adde3a7d7a1ac0f6c937146c26e/src/manga_hd_transfer/ocr_review_lettering.py#L917-L951)（[MIT 许可](LICENSE.Folirina)）。横排和缺少原稿测量的竖排在居中放不下时，先沿各行列穿过中心的连续安全区试排，再考虑缩小字号。竖排仍从右向左齐头，人工换行和安全边界保持有效。
 
 HighRes 会检查宽文字块左侧紧邻的圆点。连续 3 至 12 个小点与正文对齐、间距稳定，且补入区域没有越过所属分格或碰到其他文字、拟声词时，清字遮罩会补上这些点。复核行数与点数一致时，识别裁片也包含这些点。升级后重新识别会使用新的检测结果，原有台词和已保存的底图不会自动重写。
 

@@ -180,6 +180,16 @@ def _display_keys(units, keys):
     ]
 
 
+def same_display(primary, alternate):
+    """Compare two local reads without inventing glyph locations for the second crop."""
+
+    def key(text):
+        units = list(_units(text))
+        return _display_keys(units, _keys(units))
+
+    return primary == alternate or key(primary) == key(alternate)
+
+
 def display_spans(primary, alignment):
     """Project both sides of a unique diff onto the exact normalized strings shown for adoption."""
     differences = alignment["differences"]

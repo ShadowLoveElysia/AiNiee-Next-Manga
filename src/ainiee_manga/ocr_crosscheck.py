@@ -93,12 +93,27 @@ class CrossCheck:
             if record["role"] == "primary":
                 record["risks"].append("cut")
 
-    def bind(self, item, owner, kind, instances, *, parent=None, rows=(), fallback=False):
+    def bind(
+        self,
+        item,
+        owner,
+        kind,
+        instances,
+        *,
+        parent=None,
+        rows=(),
+        fallback=False,
+        probe=None,
+        local_only=False,
+    ):
         """Capture the owner before sorting, reflow or a later assignment of script IDs."""
         from .highres import panel_for
         from .planning import digest
 
         records = self._by_owner.get(owner, ())
+        if probe is not None:
+            # A failed primary or split can have the very same bounds as a detector line.
+            records = [r for r in records if r["role"] in {"supplement", "rectified"}]
         target = dict(
             owner=owner,
             parent=parent,
@@ -108,6 +123,10 @@ class CrossCheck:
             panel=panel_for(instances, owner),
             reads=[r["request_id"] for r in records],
         )
+        if probe:
+            target.update(probe)
+        if local_only:
+            target["local_only"] = True
         if item is None:
             self.missing[digest(owner)] = target
         else:

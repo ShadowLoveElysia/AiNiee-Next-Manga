@@ -11,6 +11,7 @@ from .lettering_style import dialogue_weights, handwritten_source, outline_mask,
 from .typesetting import SourceTypography
 from .margins import keep, protect
 from .models import LetteringOptions
+from .quality import _area, _intersection
 
 
 @dataclass
@@ -102,6 +103,8 @@ def prepare(original, items, checkpoint, *, plate=None, checks=None, unread=()):
     from .traditional import _repair
 
     active = [item for item in items if not keep(item, original.size)]
+    protected = [item.approx_bbox for item in items if keep(item, original.size)]
+    protected.extend(unread)
     instances = highres.detect(original, checkpoint) if active else None
     detected = repair.legacy_mask(original, instances) if plate is None and active else None
     clean = (original if plate is None else plate).copy()
@@ -150,23 +153,32 @@ def prepare(original, items, checkpoint, *, plate=None, checks=None, unread=()):
             )
             if source:
                 sources[item.item_id] = source
+            if (
+                plate is None
+                and checks
+                and checks.enabled
+                and support is not None
+                and not (item.locked or item.layout or item.is_mark)
+                and item.block_type == "dialogue"
+                and handwritten_source(item, source)
+            ):
+                repair.complete_note_strokes(tile, support)
             try:
                 if plate is None:
-                    ink, em, textured, mask = _repair(
+                    ink, em, textured = _repair(
                         tile,
                         original,
                         item.approx_bbox,
                         detected,
+                        clean=clean,
+                        instances=instances,
                         support=support,
                         checkpoint=checkpoint,
                         panel=highres.panel_for(instances, item.approx_bbox),
+                        protected=protected,
                         checks=checks,
                         item=item,
                     )
-                    with mask:
-                        clean.paste(tile, (x, y), mask)
-                        if checks:
-                            checks.allowed.paste(255, item.approx_bbox, mask)
                 else:
                     ink, em, textured = _saved_style(tile, original, item, support)
             except DomainError as exc:
@@ -233,7 +245,7 @@ def _line_boxes(alpha, x, y, stroke):
         }
 
 
-def _fit_item(paper, item, direction, language, page_size=None):
+def _fit_item(paper, item, direction, language, page_size=None, *, trial_size=None):
     key = item.item_id
     _, em, _, hint = paper.styles[key]
     return fit(
@@ -245,6 +257,7 @@ def _fit_item(paper, item, direction, language, page_size=None):
         hint,
         language=language,
         page_size=page_size,
+        trial_size=trial_size,
         source=paper.sources.get(key),
         lettering_options=paper.lettering,
         outside=key in paper.outside,
@@ -284,6 +297,75 @@ def _dialogue_sizes(paper, eligible, direction, checkpoint, language):
         return {}
     typical = round(median(sizes.values()))
     return {key: typical for key, size in sizes.items() if typical < size <= 1.3 * typical}
+
+
+def _dialogue_limit(paper, item, alpha):
+    """Allow a single size step only when the page cap leaves substantial unused balloon area."""
+    info = alpha.info
+    size = info["font_size"]
+    text = item.target_text
+    if (
+        not info["auto_dialogue"]
+        or item.locked
+        or item.layout
+        or item.is_mark
+        or size < 12
+        or size != info["fit_size"]
+        or len(text) > 80
+        or "\n" in text
+        or "\r" in text
+        or sum("㐀" <= c <= "鿿" for c in text) < 4
+    ):
+        return None
+    region = paper.areas[item.item_id]
+    if _area(alpha.getbbox()) > 0.34 * (region[3] > 0).sum():
+        return None
+    limit = min(round(size * 1.18), round(paper.clean.width / 31))
+    return limit if limit >= size + 2 else None
+
+
+def _same_breaks_with_margin(info, larger, safe):
+    lines = larger.info["lines"]
+    if [line["end"] for line in lines] != [line["end"] for line in info["lines"]]:
+        return False
+    pad = max(2, round(larger.info["font_size"] * 0.25))
+    for line in lines:
+        x, y, r, b = line["ink"]
+        if min(x, y, larger.width - r, larger.height - b) < pad:
+            return False
+        if not safe[y - pad : b + pad, x - pad : r + pad].all():
+            return False
+    return True
+
+
+def _roomier_dialogue(paper, item, alpha, language, occupied, remaining):
+    limit = _dialogue_limit(paper, item, alpha)
+    if not limit:
+        return None
+    info = alpha.info
+    region = paper.areas[item.item_id]
+    # The occupied mask only knows about earlier layers. Leave room for later ones as well.
+    if any(_intersection(region[0], other) for other in remaining):
+        return None
+    larger = None
+    try:
+        bounds, larger, record = _fit_item(paper, item, info["direction"], language, trial_size=limit)
+        if (
+            record["flow"] != "contour"
+            or record["size"] < info["font_size"] + 2
+            or record["font_hash"] != info["font_hash"]
+            or not _same_breaks_with_margin(info, larger, region[3])
+        ):
+            larger.close()
+            return None
+        mask = _check_placement(bounds, larger, record, paper.styles[item.item_id][2], region, occupied)
+        return bounds, larger, record, mask
+    except DomainError as exc:
+        if larger:
+            larger.close()
+        if exc.code != "TEXT_OVERFLOW":
+            raise
+        return None
 
 
 def _check_placement(bounds, alpha, record, textured, region, occupied, *, stroke=0):
@@ -328,6 +410,31 @@ def _crosses_line_art(clean, bounds, mask):
     return np.count_nonzero(glyphs & near) > max(12, 0.04 * glyphs.sum())
 
 
+def _clear_line_art(clean, bounds, alpha, mask, occupied, checkpoint):
+    """Try short translations within the same source box, retaining every glyph and its outline."""
+    from .typesetting import move_ink
+
+    if alpha.width * alpha.height > 350_000:
+        return False
+    left, top, right, bottom = mask.getbbox()
+    for line in alpha.info["lines"]:
+        left = min(left, line["origin"][0])
+        top = min(top, line["origin"][1])
+    limit = min(12, round(alpha.info["font_size"] * 0.4))
+    with occupied.crop(bounds) as taken:
+        for step in range(1, limit + 1):
+            checkpoint()
+            for dx, dy in ((step, 0), (-step, 0), (0, step), (0, -step)):
+                if min(left + dx, top + dy, alpha.width - right - dx, alpha.height - bottom - dy) < 0:
+                    continue
+                with ImageChops.offset(mask, dx, dy) as moved:
+                    if ImageChops.darker(taken, moved).getbbox() or _crosses_line_art(clean, bounds, moved):
+                        continue
+                move_ink(alpha, dx, dy)
+                return True
+    return False
+
+
 def lettering_layers(paper, items, direction, checkpoint, *, language=""):
     eligible = _dialogues(paper, items)
     if paper.lettering.font == "auto":
@@ -337,6 +444,11 @@ def lettering_layers(paper, items, direction, checkpoint, *, language=""):
     protected = [item.approx_bbox for item in items if item.item_id not in paper.styles]
     for box in (*protected, *paper.unread):
         occupied.paste(255, box)
+    remaining = {
+        it.item_id: (it.layout and it.layout.bounds) or paper.areas.get(it.item_id, (it.approx_bbox,))[0]
+        for it in items
+        if it.item_id in paper.styles
+    }
     total = 0
     for item in items:
         checkpoint()
@@ -344,6 +456,7 @@ def lettering_layers(paper, items, direction, checkpoint, *, language=""):
         if key not in paper.styles:
             continue
         color, _, textured, _ = paper.styles[key]
+        remaining.pop(key)
         region = paper.areas.get(key)
 
         def place(probe, writing):
@@ -375,9 +488,24 @@ def lettering_layers(paper, items, direction, checkpoint, *, language=""):
                     and (probe.tone == "手写" or handwritten_source(probe, paper.sources.get(key)))
                     and _crosses_line_art(paper.clean, bounds, mask)
                 ):
+                    moved = (
+                        scene is None
+                        and paper.checks
+                        and paper.checks.attempt(probe, "art_offset")
+                        and _clear_line_art(paper.clean, bounds, alpha, mask, occupied, checkpoint)
+                    )
                     if mask is not alpha:
                         mask.close()
-                    raise DomainError("BACKGROUND_COMPLEX", "Lettering crosses line art")
+                    if not moved:
+                        raise DomainError("BACKGROUND_COMPLEX", "Lettering crosses line art")
+                    mask = _check_placement(
+                        bounds, alpha, record, needs_outline, region, occupied, stroke=stroke
+                    )
+                    if _crosses_line_art(paper.clean, bounds, mask):
+                        if mask is not alpha:
+                            mask.close()
+                        raise DomainError("BACKGROUND_COMPLEX", "Lettering outline crosses line art")
+                    paper.checks.repairs[key].append("art_offset")
             except DomainError:
                 alpha.close()
                 raise
@@ -390,6 +518,13 @@ def lettering_layers(paper, items, direction, checkpoint, *, language=""):
                 )
             else:
                 bounds, alpha, record, mask = place(item, direction)
+            if record["flow"] == "contour" and key not in paper.scenes:
+                trial = _roomier_dialogue(paper, item, alpha, language, occupied, remaining.values())
+                if trial:
+                    if mask is not alpha:
+                        mask.close()
+                    alpha.close()
+                    bounds, alpha, record, mask = trial
         except DomainError as exc:
             exc.details.setdefault("item_id", key)
             raise
